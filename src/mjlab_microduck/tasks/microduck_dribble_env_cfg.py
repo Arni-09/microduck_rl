@@ -1,0 +1,260 @@
+"""Microduck Dribble task — walk as commanded while keeping a ball in front.
+
+The twist command means the same as in the walk ("go this way at this
+speed"); the ball has to come along. Rewards = the velocity recipe verbatim +
+a ball-keeping layer (ball just ahead of the feet, ball moving at the commanded
+velocity, ball inside the camera view). Losing the ball (> 0.5 m) ends the
+episode.
+
+Perception (the reason this differs from BallKick, which is ball-blind):
+  - The real head camera is an IMX219, 62° across the sensor's long axis,
+    mounted a quarter turn off → 62° VERTICAL × ~37° horizontal (runtime repo
+    mediad/src/camera.rs, validated on hardware 2026-09-08). Beta boards carry
+    a GC2093 whose FOV is unmeasured — re-check FOV_* once it is.
+  - Measured in sim at STAND: with the head at HOME the floor is only visible
+    beyond ~48 cm, i.e. the robot cannot see a ball at its feet. Neck -0.3 /
+    head +0.6 (52° down) sees ~12–60 cm → HEAD_LOOK_DOWN is the head target.
+  - Actor obs: [x, y, visible, 0] of the ball in the robot's yaw frame,
+    noisy, with dropout and 40–100 ms latency; out of view → last-seen value
+    with visible=0 (mdp.dribble_ball_obs). The critic gets the true state.
+
+Obs slots (61D layout kept, so it hot-swaps with the walk):
+  - The ball obs lives in the HEAD-COMMAND slot (4D). Not the body slot: this
+    task warm-starts from a walk whose normalizer is frozen (count ~4e9) with
+    body-slot std 0.003 — a 0.13 m ball offset there would be a ~10σ input.
+    Head-slot std is ~0.6–0.8, so ball values land in-distribution.
+    RUNTIME CONTRACT: feed [ball_x, ball_y, visible, 0] in head_pose slots.
+  - Body slot (6D) is zero-padded in the actor (zeros are in-distribution).
+  - The head is driven by the policy towards HEAD_LOOK_DOWN through the
+    inherited head_pose_tracking reward (the command is fixed, not observed).
+
+Physics: ball.xml's rolling friction is inert (default condim=3 → the sim
+ball rolls forever). Here the ball gets condim=6 (dribble only; ball.xml is
+untouched, BallKick is tuned on it) and its rolling-friction coefficient is
+randomized — Coulomb rolling resistance. MEASURED in this env (ball rolled
+away at 0.5 m/s): μ_roll 0.001 → 0.08 m/s² (hard floor, ~6 s to stop),
+0.003 → 0.44, 0.006 → 0.73 m/s² (carpet, ~0.7 s). Re-measure on the real
+floor (roll the ball, time it) and move the range if it is outside this.
+NOT dof_damping on the ball's free joint: per-env damping there made the warp
+solver blow the ball up to >1e9 m/s in 100% of envs (scripted stress test).
+
+WARM START from your walk checkpoint (same 61D obs / 76D critic / 512-256-128):
+    MICRODUCK_WARM_START=1 uv run train Mjlab-Dribble-Flat-MicroDuck \
+        --env.scene.num-envs 4096 --agent.resume True \
+        --agent.load-run <run_dir> --agent.load-checkpoint model_N.pt
+The inherited velocity curricula are collapsed to their final stage (the walk
+already exists); the critic's ball-velocity block is scaled (CRITIC_BALL_SCALE)
+for the same frozen-normalizer reason.
+"""
+
+import dataclasses
+import os
+
+import mujoco
+from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.envs.mdp import dr
+from mjlab.managers import (
+    EventTermCfg,
+    ObservationTermCfg,
+    RewardTermCfg,
+    TerminationTermCfg,
+)
+from mjlab.managers.scene_entity_config import SceneEntityCfg
+from mjlab.rl import RslRlModelCfg, RslRlOnPolicyRunnerCfg
+
+from mjlab_microduck.robot.microduck_constants import (
+    MICRODUCK_BALL_CFG,
+    MICRODUCK_STANDUP_ROBOT_CFG,
+    get_ball_spec,
+)
+from mjlab_microduck.tasks import mdp as microduck_mdp
+from mjlab_microduck.tasks.microduck_velocity_env_cfg import (
+    make_microduck_velocity_env_cfg,
+)
+from mjlab_microduck.tasks.microduck_velstand_env_cfg import _collapse_curricula_to_final
+from mjlab_microduck.tasks.symmetry import PpoWithSymmetryCfg
+
+# Warm start from a trained walk (see docstring) — keyed off the SAME env var
+# as mdp.py Patch 5 (forwarded into HF Jobs), so "curricula collapsed" and
+# "counters restarted on load" can never disagree. Unset = from scratch: the
+# inherited velocity curricula run from stage 0.
+WARM_START = os.environ.get(microduck_mdp.WARM_START_ENV, "") not in ("", "0")
+
+# ── Ball ──────────────────────────────────────────────────────────────────────
+BALL_RADIUS = 0.035
+BALL_SPAWN = (0.14, 0.0)          # yaw frame, m (toes at ~+0.034)
+BALL_SPAWN_NOISE = 0.03           # ± per axis
+BALL_TARGET = (0.13, 0.0)         # where the ball should stay, yaw frame
+BALL_TARGET_STD = 0.08
+BALL_VEL_STD = 0.15               # m/s
+BALL_LOST_DIST = 0.5
+BALL_FRICTION_RANGE = (0.3, 0.8)
+BALL_ROLLING_FRICTION_RANGE = (0.001, 0.006)  # see docstring
+
+# ── Perception ────────────────────────────────────────────────────────────────
+FOV_V_DEG = (58.0, 66.0)          # nominal 62 (IMX219)
+FOV_H_DEG = (34.0, 40.0)          # nominal ~37 (16:9 crop of the 62°)
+BALL_OBS_NOISE_ABS = 0.01         # m
+BALL_OBS_NOISE_REL = 0.05         # × distance
+BALL_OBS_DROPOUT = 0.1
+BALL_OBS_LAG = (2, 5)             # steps @ 50 Hz = 40–100 ms
+CRITIC_BALL_SCALE = 0.02          # see docstring (frozen critic normalizer)
+
+# Head target: delta from HOME [neck_pitch, head_pitch, head_yaw, head_roll].
+HEAD_LOOK_DOWN = (-0.3, 0.6, 0.0, 0.0)
+
+# ── Commands (yaw frame) ──────────────────────────────────────────────────────
+CMD_LIN_X = (0.0, 0.3)            # no backward dribbling
+CMD_LIN_Y = (-0.1, 0.1)
+CMD_ANG_Z = (-0.6, 0.6)
+TURN_IN_PLACE_FRACTION = 0.05     # orbiting a ball in place is hard; keep it rare
+
+# ── Rewards ───────────────────────────────────────────────────────────────────
+W_BALL_PROXIMITY = 2.0
+W_BALL_VELOCITY = 2.0
+W_BALL_VISIBLE = 0.5
+
+
+def _rolling_ball_spec() -> mujoco.MjSpec:
+    """ball.xml with condim=6, so its rolling friction actually acts."""
+    spec = get_ball_spec()
+    spec.geom("ball_geom").condim = 6
+    return spec
+
+
+def make_microduck_dribble_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    # Walk layer: the velocity recipe, verbatim (DR, obs noise, delays, NaN guard).
+    cfg = make_microduck_velocity_env_cfg(play=play, rough=False)
+    if WARM_START and not play:
+        _collapse_curricula_to_final(cfg)
+
+    # Ground-contact model: the ball must be able to hit shins, not only the
+    # walk model's foot pads. Robot MUST stay the first entity.
+    cfg.scene.entities = {
+        "robot": MICRODUCK_STANDUP_ROBOT_CFG,
+        "ball": dataclasses.replace(MICRODUCK_BALL_CFG, spec_fn=_rolling_ball_spec),
+    }
+    cfg.sim.nconmax = max(cfg.sim.nconmax or 0, 50)
+
+    # ── Commands ──────────────────────────────────────────────────────────────
+    twist = cfg.commands["twist"]
+    twist.ranges.lin_vel_x = CMD_LIN_X
+    twist.ranges.lin_vel_y = CMD_LIN_Y
+    twist.ranges.ang_vel_z = CMD_ANG_Z
+    twist.rel_turn_in_place_envs = TURN_IN_PLACE_FRACTION
+
+    # Fixed look-down head target (not observed: the head slot carries the ball).
+    cfg.commands["head_pose"].ranges = tuple((v, v) for v in HEAD_LOOK_DOWN)
+    del cfg.curriculum["head_pose_range"]
+    del cfg.commands["body_pose"]
+    del cfg.rewards["body_pose_tracking"]
+    del cfg.curriculum["body_pose_range"]
+
+    # ── Observations: same 61D actor / 76D critic shapes as the walk ──────────
+    cfg.observations["actor"].terms["head_command"] = ObservationTermCfg(
+        func=microduck_mdp.dribble_ball_obs,
+        params={
+            "noise_abs": BALL_OBS_NOISE_ABS,
+            "noise_rel": BALL_OBS_NOISE_REL,
+            "dropout_prob": BALL_OBS_DROPOUT,
+        },
+        delay_min_lag=BALL_OBS_LAG[0],
+        delay_max_lag=BALL_OBS_LAG[1],
+    )
+    cfg.observations["actor"].terms["body_command"] = ObservationTermCfg(
+        func=microduck_mdp.zero_command_padding, params={"dim": 6},
+    )
+    # Critic: true ball position + in-view (head slot, unscaled — its normalizer
+    # is wide) and true ball velocity (body slot, scaled — narrow normalizer).
+    cfg.observations["critic"].terms["head_command"] = ObservationTermCfg(
+        func=microduck_mdp.dribble_ball_obs_privileged_pos,
+    )
+    cfg.observations["critic"].terms["body_command"] = ObservationTermCfg(
+        func=microduck_mdp.dribble_ball_obs_privileged, scale=CRITIC_BALL_SCALE,
+    )
+
+    # ── Rewards: ball-keeping layer on top of the walk ────────────────────────
+    cfg.rewards["ball_proximity"] = RewardTermCfg(
+        func=microduck_mdp.dribble_ball_proximity,
+        weight=W_BALL_PROXIMITY,
+        params={"target": BALL_TARGET, "std": BALL_TARGET_STD},
+    )
+    cfg.rewards["ball_velocity"] = RewardTermCfg(
+        func=microduck_mdp.dribble_ball_velocity_tracking,
+        weight=W_BALL_VELOCITY,
+        params={"command_name": "twist", "std": BALL_VEL_STD},
+    )
+    cfg.rewards["ball_visible"] = RewardTermCfg(
+        func=microduck_mdp.dribble_ball_visible, weight=W_BALL_VISIBLE,
+    )
+
+    # ── Terminations ──────────────────────────────────────────────────────────
+    cfg.terminations["ball_lost"] = TerminationTermCfg(
+        func=microduck_mdp.dribble_ball_lost,
+        params={"max_dist": BALL_LOST_DIST},
+        time_out=False,
+    )
+
+    # ── Events (order matters: ball after the robot reset, perception after ball)
+    cfg.events["reset_ball"] = EventTermCfg(
+        func=microduck_mdp.reset_ball_in_front_of_foot,
+        mode="reset",
+        params={"offset": BALL_SPAWN, "noise_xy": BALL_SPAWN_NOISE, "ball_radius": BALL_RADIUS},
+    )
+    cfg.events["reset_dribble_perception"] = EventTermCfg(
+        func=microduck_mdp.reset_dribble_perception,
+        mode="reset",
+        params={"vfov_deg": FOV_V_DEG, "hfov_deg": FOV_H_DEG},
+    )
+    cfg.events["ball_friction"] = EventTermCfg(
+        func=dr.geom_friction,
+        mode="reset",
+        params={
+            "asset_cfg": SceneEntityCfg("ball", geom_names=("ball_geom",)),
+            "operation": "abs",
+            "axes": [0, 2],  # sliding, rolling
+            "ranges": {0: BALL_FRICTION_RANGE, 2: BALL_ROLLING_FRICTION_RANGE},
+        },
+    )
+
+    return cfg
+
+
+MicroduckDribbleRlCfg = RslRlOnPolicyRunnerCfg(
+    actor=RslRlModelCfg(
+        hidden_dims=(512, 256, 128),
+        activation="elu",
+        obs_normalization=True,  # normalizer MUST be baked into ONNX by export.py
+        distribution_cfg={
+            "class_name": "GaussianDistribution",
+            "init_std": 1.0,
+            "std_type": "scalar",
+        },
+    ),
+    critic=RslRlModelCfg(
+        hidden_dims=(512, 256, 128),
+        activation="elu",
+        obs_normalization=True,
+    ),
+    algorithm=PpoWithSymmetryCfg(
+        value_loss_coef=1.0,
+        use_clipped_value_loss=True,
+        clip_param=0.2,
+        entropy_coef=0.01,
+        num_learning_epochs=5,
+        num_mini_batches=4,
+        learning_rate=1.0e-3,
+        schedule="adaptive",
+        gamma=0.99,
+        lam=0.95,
+        desired_kl=0.01,
+        max_grad_norm=1.0,
+        symmetry_cfg=None,  # ball obs is not in the mirror table
+    ),
+    wandb_project="mjlab_microduck",
+    experiment_name="dribble",
+    run_name="dribble",
+    save_interval=250,
+    num_steps_per_env=24,
+    max_iterations=3000,
+)

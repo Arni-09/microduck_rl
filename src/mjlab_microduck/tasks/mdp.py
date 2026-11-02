@@ -6056,6 +6056,189 @@ def ball_vel_in_base(
     return torch.bmm(rot.transpose(1, 2), vel.unsqueeze(-1)).squeeze(-1)
 
 
+# =============================================================================
+# Dribble task — head-camera ball perception model, ball-keeping rewards
+# =============================================================================
+# Unlike BallKick the actor SEES the ball, through a model of the real head
+# camera (IMX219, 62° along the long axis; mounted a quarter turn off, so the
+# long axis is VERTICAL: 62° × ~37°). A ball outside that cone is not seen —
+# the obs then holds the last-seen position with visible=0. All ball positions
+# are in the robot's YAW frame (heading-aligned, gravity-level): x forward,
+# y left — what the runtime gets from detection + head FK + IMU ground plane.
+
+
+def _yaw_rotate_into_robot(env: ManagerBasedRlEnv, vec_w_xy: torch.Tensor) -> torch.Tensor:
+    """Rotate world-frame XY vectors into the robot's yaw frame."""
+    q = env.scene["robot"].data.root_link_quat_w
+    qw, qx, qy, qz = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    yaw = torch.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+    c, s = torch.cos(yaw), torch.sin(yaw)
+    x, y = vec_w_xy[:, 0], vec_w_xy[:, 1]
+    return torch.stack((c * x + s * y, -s * x + c * y), dim=1)
+
+
+def dribble_ball_pos_yaw(env: ManagerBasedRlEnv, asset_name: str = "ball") -> torch.Tensor:
+    """True ball XY relative to the robot root, in the robot's yaw frame."""
+    rel = env.scene[asset_name].data.root_link_pos_w[:, :2] - env.scene["robot"].data.root_link_pos_w[:, :2]
+    return _yaw_rotate_into_robot(env, rel)
+
+
+def _dribble_state(env: ManagerBasedRlEnv) -> dict:
+    """Per-env perception state: camera FOV (rad, [vertical, horizontal]) and
+    the last-seen ball position. Allocated lazily, (re)set by reset_dribble_perception."""
+    st = getattr(env, "_dribble_perception", None)
+    if st is None:
+        st = {
+            "fov": torch.tensor([[math.radians(62.0), math.radians(37.0)]], device=env.device).repeat(env.num_envs, 1),
+            "last_seen": torch.zeros(env.num_envs, 2, device=env.device),
+        }
+        env._dribble_perception = st
+    return st
+
+
+def dribble_ball_in_camera_view(
+    env: ManagerBasedRlEnv,
+    asset_name: str = "ball",
+    camera_site: str = "head_camera",
+    max_range: float = 1.5,
+) -> torch.Tensor:
+    """Bool (num_envs,): ball centre inside the head camera's view cone.
+
+    Camera frame = the ``head_camera`` SITE (x = optical axis, y = image
+    horizontal, z = image vertical). NOT the MJCF <camera>, whose frame uses
+    MuJoCo's -z-forward convention. Self-occlusion by the feet is ignored.
+    """
+    robot: Entity = env.scene["robot"]
+    cache = env.__dict__.setdefault("_dribble_cam_site", {})
+    if camera_site not in cache:
+        ids, _ = robot.find_sites(camera_site)
+        cache[camera_site] = ids[0]
+    sid = cache[camera_site]
+    rel = env.scene[asset_name].data.root_link_pos_w - robot.data.site_pos_w[:, sid]
+    rot = matrix_from_quat(robot.data.site_quat_w[:, sid])
+    c = torch.bmm(rot.transpose(1, 2), rel.unsqueeze(-1)).squeeze(-1)
+    fov = _dribble_state(env)["fov"]
+    fwd = c[:, 0].clamp(min=1e-6)
+    return (
+        (c[:, 0] > 0.02)
+        & (torch.atan2(c[:, 2].abs(), fwd) < fov[:, 0] / 2)
+        & (torch.atan2(c[:, 1].abs(), fwd) < fov[:, 1] / 2)
+        & (c.norm(dim=1) < max_range)
+    )
+
+
+def reset_dribble_perception(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    vfov_deg: tuple = (58.0, 66.0),
+    hfov_deg: tuple = (34.0, 40.0),
+    asset_name: str = "ball",
+):
+    """Sample per-episode camera FOV; seed the ball memory with the true spawn
+    position (deployment hands over from a policy/operator that has seen the
+    ball). Must run AFTER the ball reset event."""
+    if env_ids is None or len(env_ids) == 0:
+        return
+    env_ids = env_ids.to(env.device)
+    st = _dribble_state(env)
+    n = len(env_ids)
+    for i, (lo, hi) in enumerate((vfov_deg, hfov_deg)):
+        st["fov"][env_ids, i] = torch.empty(n, device=env.device).uniform_(math.radians(lo), math.radians(hi))
+    # Root states written by the reset events are only in qpos until the next
+    # forward(), so compute from qpos (cf. reset_ball_in_front_of_foot).
+    robot: Entity = env.scene["robot"]
+    ball: Entity = env.scene[asset_name]
+    r = env.sim.data.qpos[env_ids][:, robot.indexing.free_joint_q_adr]
+    b = env.sim.data.qpos[env_ids][:, ball.indexing.free_joint_q_adr]
+    qw, qx, qy, qz = r[:, 3], r[:, 4], r[:, 5], r[:, 6]
+    yaw = torch.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+    dx, dy = b[:, 0] - r[:, 0], b[:, 1] - r[:, 1]
+    st["last_seen"][env_ids, 0] = torch.cos(yaw) * dx + torch.sin(yaw) * dy
+    st["last_seen"][env_ids, 1] = -torch.sin(yaw) * dx + torch.cos(yaw) * dy
+
+
+def dribble_ball_obs(
+    env: ManagerBasedRlEnv,
+    asset_name: str = "ball",
+    noise_abs: float = 0.01,
+    noise_rel: float = 0.05,
+    dropout_prob: float = 0.1,
+) -> torch.Tensor:
+    """ACTOR ball obs, 4D: [x, y, visible, 0] (yaw frame, metres).
+
+    Seen this step (in the camera cone, not dropped) → refresh the memory with
+    a noisy measurement (abs + distance-proportional, like a monocular ground
+    projection) and visible=1. Otherwise hold the last-seen value, visible=0.
+    Latency comes from the term's delay buffer in the cfg. Call from ONE obs
+    group only (it advances the memory).
+    """
+    st = _dribble_state(env)
+    true = dribble_ball_pos_yaw(env, asset_name)
+    seen = dribble_ball_in_camera_view(env, asset_name)
+    seen &= torch.rand(env.num_envs, device=env.device) >= dropout_prob
+    sigma = noise_abs + noise_rel * true.norm(dim=1, keepdim=True)
+    meas = true + torch.randn_like(true) * sigma
+    st["last_seen"] = torch.where(seen.unsqueeze(1), meas, st["last_seen"])
+    out = torch.zeros(env.num_envs, 4, device=env.device)
+    out[:, :2] = st["last_seen"]
+    out[:, 2] = seen.float()
+    return torch.nan_to_num(out, nan=0.0)
+
+
+def dribble_ball_obs_privileged_pos(env: ManagerBasedRlEnv, asset_name: str = "ball") -> torch.Tensor:
+    """CRITIC ball obs, 4D (actor-slot layout): true [x, y, in_view, 0], yaw frame."""
+    out = torch.zeros(env.num_envs, 4, device=env.device)
+    out[:, :2] = dribble_ball_pos_yaw(env, asset_name)
+    out[:, 2] = dribble_ball_in_camera_view(env, asset_name).float()
+    return torch.nan_to_num(out, nan=0.0)
+
+
+def dribble_ball_obs_privileged(env: ManagerBasedRlEnv, asset_name: str = "ball") -> torch.Tensor:
+    """CRITIC ball obs, 6D: true [vx, vy, x, y, 0, 0] in the yaw frame."""
+    out = torch.zeros(env.num_envs, 6, device=env.device)
+    out[:, :2] = _yaw_rotate_into_robot(env, env.scene[asset_name].data.root_link_lin_vel_w[:, :2])
+    out[:, 2:4] = dribble_ball_pos_yaw(env, asset_name)
+    return torch.nan_to_num(out, nan=0.0)
+
+
+def dribble_ball_proximity(
+    env: ManagerBasedRlEnv,
+    target: tuple = (0.13, 0.0),
+    std: float = 0.08,
+    asset_name: str = "ball",
+) -> torch.Tensor:
+    """Gaussian on the ball's yaw-frame offset from a spot just ahead of the feet."""
+    err = dribble_ball_pos_yaw(env, asset_name) - torch.tensor(target, device=env.device)
+    return torch.exp(-(err.square().sum(dim=1)) / std**2)
+
+
+def dribble_ball_velocity_tracking(
+    env: ManagerBasedRlEnv,
+    command_name: str = "twist",
+    std: float = 0.15,
+    asset_name: str = "ball",
+) -> torch.Tensor:
+    """Gaussian on ball XY velocity vs the commanded linear twist (yaw frame).
+
+    The ball must travel at the speed the robot is told to walk: a big kick
+    overshoots (pays ~0 while it flies away), parking the ball pays ~0 while
+    a non-zero command is active. At zero command it pays for a still ball.
+    """
+    cmd = env.command_manager.get_command(command_name)[:, :2]
+    vel = _yaw_rotate_into_robot(env, env.scene[asset_name].data.root_link_lin_vel_w[:, :2])
+    return torch.exp(-((vel - cmd).square().sum(dim=1)) / std**2)
+
+
+def dribble_ball_visible(env: ManagerBasedRlEnv, asset_name: str = "ball") -> torch.Tensor:
+    """1 while the ball is inside the camera cone (true geometry, no dropout)."""
+    return dribble_ball_in_camera_view(env, asset_name).float()
+
+
+def dribble_ball_lost(env: ManagerBasedRlEnv, max_dist: float = 0.5, asset_name: str = "ball") -> torch.Tensor:
+    """Termination: ball further than ``max_dist`` from the robot (XY)."""
+    return dribble_ball_pos_yaw(env, asset_name).norm(dim=1) > max_dist
+
+
 # --------------------------------------------------------------------------- #
 # Tâche SPIN — rotation rapide sur place sur rollers                            #
 # --------------------------------------------------------------------------- #

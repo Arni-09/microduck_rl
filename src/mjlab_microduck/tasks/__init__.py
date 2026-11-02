@@ -43,6 +43,10 @@ from .microduck_ball_kick_env_cfg import (
     make_microduck_ball_kick_env_cfg,
     MicroduckBallKickRlCfg,
 )
+from .microduck_dribble_env_cfg import (
+    make_microduck_dribble_env_cfg,
+    MicroduckDribbleRlCfg,
+)
 from .microduck_sitstand_env_cfg import (
     make_microduck_sitstand_env_cfg,
     MicroduckSitStandRlCfg,
@@ -161,6 +165,16 @@ register_mjlab_task(
     env_cfg=make_microduck_ball_kick_env_cfg(),
     play_env_cfg=make_microduck_ball_kick_env_cfg(play=True),
     rl_cfg=MicroduckBallKickRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Dribble — walk as commanded while keeping a ball in front, seen through a
+# model of the real head camera (ball obs in the head-command slot).
+register_mjlab_task(
+    task_id="Mjlab-Dribble-Flat-MicroDuck",
+    env_cfg=make_microduck_dribble_env_cfg(),
+    play_env_cfg=make_microduck_dribble_env_cfg(play=True),
+    rl_cfg=MicroduckDribbleRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
