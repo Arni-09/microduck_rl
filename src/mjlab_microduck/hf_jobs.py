@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -41,6 +42,41 @@ from huggingface_hub import HfApi, Volume, get_token
 DEFAULT_IMAGE = "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime"
 DEFAULT_FLAVOR = "l4x1"
 DEFAULT_TIMEOUT = "12h"
+
+HF_REF_PREFIX = "hf://"
+CKPT_NAME_RE = re.compile(r"model_\d+\.pt")
+
+
+def parse_hf_ref(ref: str) -> tuple[str, str]:
+    """hf://<owner>/<repo>/<path/in/repo> → (repo_id, path). Model repos only."""
+    parts = ref.removeprefix(HF_REF_PREFIX).split("/")
+    if not ref.startswith(HF_REF_PREFIX) or len(parts) < 3 or not CKPT_NAME_RE.fullmatch(parts[-1]):
+        raise ValueError(f"expected hf://<owner>/<repo>/<path>/model_N.pt, got {ref!r}")
+    return "/".join(parts[:2]), "/".join(parts[2:])
+
+
+def stage_init_checkpoint(ref: str, task: str, logs_root: Path = Path("logs/rsl_rl")) -> list[str]:
+    """Inside the job: put the init checkpoint where mjlab's loader looks
+    (logs/rsl_rl/<experiment>/init/) and return the train args that load it.
+
+    ``ref`` is a mounted path (/src/init/...) or an hf:// model-repo ref.
+    """
+    import shutil
+
+    import mjlab_microduck.tasks  # noqa: F401  (registers tasks)
+    from mjlab.tasks.registry import load_rl_cfg
+
+    if ref.startswith(HF_REF_PREFIX):
+        from huggingface_hub import hf_hub_download
+
+        repo_id, path = parse_hf_ref(ref)
+        src = Path(hf_hub_download(repo_id=repo_id, filename=path))
+    else:
+        src = Path(ref)
+    dst = logs_root / load_rl_cfg(task).experiment_name / "init" / src.name
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    return ["--agent.resume", "True", "--agent.load-run", "init", "--agent.load-checkpoint", src.name]
 
 # Bootstrap script run inside the container. `$VAR` is expanded by the
 # container shell from the job's env vars.
@@ -77,6 +113,11 @@ echo "[bootstrap] launching checkpoint uploader"
 mkdir -p logs/rsl_rl
 nohup uv run python scripts/hf/uploader.py > /tmp/uploader.log 2>&1 &
 UPLOADER_PID=$!
+
+if [ -n "${INIT_CKPT:-}" ]; then
+    echo "[bootstrap] staging init checkpoint $INIT_CKPT"
+    TRAIN_ARGS="$TRAIN_ARGS $(uv run python scripts/hf/stage_init_checkpoint.py | tail -1)"
+fi
 
 echo "[bootstrap] starting training: uv run train $TRAIN_ARGS"
 set +e
@@ -294,6 +335,14 @@ def submit(argv: list[str]) -> int:
              "with 'wheel is invalid: Missing .dist-info', 2026-07-21).",
     )
     ap.add_argument(
+        "--init-checkpoint",
+        default=None,
+        help="Start from a checkpoint: a local model_N.pt (uploaded next to the source "
+             "tarball) or hf://<repo_id>/<path/to/model_N.pt> (e.g. a crashed run's ckpt "
+             "repo). Adds --agent.resume/load-run/load-checkpoint inside the job. Resuming "
+             "a crashed run: leave MICRODUCK_WARM_START unset; warm-starting another task: set it.",
+    )
+    ap.add_argument(
         "--no-wandb", action="store_true",
         help="Do not forward a wandb API key (training will fail if wandb is enabled).",
     )
@@ -330,6 +379,23 @@ def submit(argv: list[str]) -> int:
     # behaves like the local run.
     if os.environ.get("MICRODUCK_WARM_START"):
         env["MICRODUCK_WARM_START"] = os.environ["MICRODUCK_WARM_START"]
+    init_local: Path | None = None
+    if args.init_checkpoint:
+        if args.init_checkpoint.startswith(HF_REF_PREFIX):
+            try:
+                parse_hf_ref(args.init_checkpoint)  # fail here, not 10 min into the job
+            except ValueError as e:
+                print(f"error: --init-checkpoint: {e}", file=sys.stderr)
+                return 1
+            env["INIT_CKPT"] = args.init_checkpoint
+        else:
+            init_local = Path(args.init_checkpoint).expanduser().resolve()
+            if not init_local.is_file() or not CKPT_NAME_RE.fullmatch(init_local.name):
+                print(f"error: --init-checkpoint {init_local} is not an existing model_N.pt", file=sys.stderr)
+                return 1
+            env["INIT_CKPT"] = f"/src/init/{stamp}/{init_local.name}"
+        mode = "WARM START (curricula restart)" if os.environ.get("MICRODUCK_WARM_START") else "RESUME (curricula continue)"
+        print(f"[init] {args.init_checkpoint} — {mode}")
     secrets: dict[str, str] = {"HF_TOKEN": token}
 
     # Forward wandb credentials (env var, then ~/.netrc)
@@ -392,6 +458,14 @@ def submit(argv: list[str]) -> int:
             repo_id=src_repo,
             repo_type="dataset",
         )
+        if init_local is not None:
+            print(f"[init] uploading {init_local.name} ({init_local.stat().st_size / 1e6:.1f} MB)")
+            api.upload_file(
+                path_or_fileobj=str(init_local),
+                path_in_repo=env["INIT_CKPT"].removeprefix("/src/"),
+                repo_id=src_repo,
+                repo_type="dataset",
+            )
         api.create_repo(ckpt_repo, repo_type="model", private=True, exist_ok=True)
         if cache_bucket is not None:
             api.create_bucket(cache_bucket, private=True, exist_ok=True)
