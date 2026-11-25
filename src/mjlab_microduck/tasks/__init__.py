@@ -45,6 +45,20 @@ from .microduck_ball_kick_env_cfg import (
 )
 from .microduck_dribble_env_cfg import (
     make_microduck_dribble_env_cfg,
+    make_microduck_dribble2_env_cfg,
+    make_microduck_dribble3_env_cfg,
+    make_microduck_dribble4_env_cfg,
+    make_microduck_dribble5_env_cfg,
+    make_microduck_dribble6_env_cfg,
+    make_microduck_dribble7_env_cfg,
+    make_microduck_dribble_turn_tightgate_env_cfg,
+    MicroduckDribble2RlCfg,
+    MicroduckDribble3RlCfg,
+    MicroduckDribble4RlCfg,
+    MicroduckDribble5RlCfg,
+    MicroduckDribble6RlCfg,
+    MicroduckDribble7RlCfg,
+    MicroduckDribbleTurnTightGateRlCfg,
     MicroduckDribbleRlCfg,
 )
 from .microduck_sitstand_env_cfg import (
@@ -183,6 +197,46 @@ register_mjlab_task(
     env_cfg=make_microduck_dribble_env_cfg(),
     play_env_cfg=make_microduck_dribble_env_cfg(play=True),
     rl_cfg=MicroduckDribbleRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Dribble v2 — same task, strict + loose speed/turn tracking (the v1 dribbler ignored turns).
+register_mjlab_task(
+    task_id="Mjlab-Dribble2-Flat-MicroDuck",
+    env_cfg=make_microduck_dribble2_env_cfg(),
+    play_env_cfg=make_microduck_dribble2_env_cfg(play=True),
+    rl_cfg=MicroduckDribble2RlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Dribble v3 — v2 + turn-widened ball std + turn-range curriculum, warm start from the walker.
+register_mjlab_task(
+    task_id="Mjlab-Dribble3-Flat-MicroDuck",
+    env_cfg=make_microduck_dribble3_env_cfg(),
+    play_env_cfg=make_microduck_dribble3_env_cfg(play=True),
+    rl_cfg=MicroduckDribble3RlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Dribble v4 (from the walker, anti-freeze), v5 (from dribble v2), v6 (v5 + following gate), v7 (v4 + strict tracking) — turning probes.
+for _v, _make, _rl in ((4, make_microduck_dribble4_env_cfg, MicroduckDribble4RlCfg),
+                       (5, make_microduck_dribble5_env_cfg, MicroduckDribble5RlCfg),
+                       (6, make_microduck_dribble6_env_cfg, MicroduckDribble6RlCfg),
+                       (7, make_microduck_dribble7_env_cfg, MicroduckDribble7RlCfg)):
+    register_mjlab_task(
+        task_id=f"Mjlab-Dribble{_v}-Flat-MicroDuck",
+        env_cfg=_make(),
+        play_env_cfg=_make(play=True),
+        rl_cfg=_rl,
+        runner_cls=MicroduckOnPolicyRunner,
+    )
+
+# Dribble with turning, tight following gate (from dribble4 / "turn-gate" @1497).
+register_mjlab_task(
+    task_id="Mjlab-DribbleTurnTightGate-Flat-MicroDuck",
+    env_cfg=make_microduck_dribble_turn_tightgate_env_cfg(),
+    play_env_cfg=make_microduck_dribble_turn_tightgate_env_cfg(play=True),
+    rl_cfg=MicroduckDribbleTurnTightGateRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

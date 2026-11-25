@@ -6337,6 +6337,48 @@ def dribble_ball_proximity(
     return torch.exp(-(err.square().sum(dim=1)) / std**2)
 
 
+def dribble_ball_proximity_turning(
+    env: ManagerBasedRlEnv,
+    target: tuple = (0.13, 0.0),
+    std: float = 0.08,
+    lat_std_per_turn: float = 0.2,
+    command_name: str = "twist",
+    asset_name: str = "ball",
+) -> torch.Tensor:
+    """dribble_ball_proximity, but the sideways std widens with the commanded turn rate:
+    lat_std = std + lat_std_per_turn * |wz_cmd| (0.6 rad/s -> 0.20 m). Turning makes the ball
+    drift sideways before a foot can steer it back; the fixed std made that cost more than
+    the turn reward paid, so dribblers learned to ignore turn commands."""
+    err = dribble_ball_pos_yaw(env, asset_name) - torch.tensor(target, device=env.device)
+    wz = env.command_manager.get_command(command_name)[:, 2].abs()
+    lat_std = std + lat_std_per_turn * wz
+    return torch.exp(-err[:, 0].square() / std**2 - err[:, 1].square() / lat_std.square())
+
+
+def dribble_ball_proximity_following(
+    env: ManagerBasedRlEnv,
+    target: tuple = (0.13, 0.0),
+    std: float = 0.08,
+    lat_std_per_turn: float = 0.2,
+    lin_std: float = 0.2,
+    ang_std: float = 0.5,
+    command_name: str = "twist",
+    asset_name: str = "ball",
+) -> torch.Tensor:
+    """dribble_ball_proximity_turning × how well the body follows the twist command.
+
+    Anti-freeze: walker → dribbler warm starts froze (stand next to the ball, ignore the
+    command) because a parked ball paid full proximity. Here a parked ball pays
+    exp(-0.2²/0.2²)=37% when 0.2 m/s is asked, and ignoring a 0.4 rad/s turn keeps 53%:
+    a gradient towards moving, not a cliff."""
+    near = dribble_ball_proximity_turning(env, target, std, lat_std_per_turn, command_name, asset_name)
+    cmd = env.command_manager.get_command(command_name)
+    data = env.scene["robot"].data
+    lin_err = (cmd[:, :2] - data.root_link_lin_vel_b[:, :2]).square().sum(dim=1)
+    ang_err = (cmd[:, 2] - data.root_link_ang_vel_b[:, 2]).square()
+    return near * torch.exp(-lin_err / lin_std**2 - ang_err / ang_std**2)
+
+
 def dribble_ball_velocity_tracking(
     env: ManagerBasedRlEnv,
     command_name: str = "twist",
