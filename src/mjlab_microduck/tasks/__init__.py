@@ -41,7 +41,9 @@ from .microduck_ground_pick_env_cfg import (
 )
 from .microduck_ball_kick_env_cfg import (
     make_microduck_ball_kick_env_cfg,
+    make_microduck_ball_kick_see_env_cfg,
     MicroduckBallKickRlCfg,
+    MicroduckBallKickSeeRlCfg,
 )
 from .microduck_dribble_env_cfg import (
     make_microduck_dribble_env_cfg,
@@ -189,6 +191,16 @@ register_mjlab_task(
     env_cfg=make_microduck_ball_kick_env_cfg(),
     play_env_cfg=make_microduck_ball_kick_env_cfg(play=True),
     rl_cfg=MicroduckBallKickRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# BallKickSee — right-foot kick that gets a noisy estimate of the ball's offset from its spot
+# (head-command slot), trained on wider placement. Warm start from Pollen's ball_kick_right.
+register_mjlab_task(
+    task_id="Mjlab-BallKickSee-Flat-MicroDuck",
+    env_cfg=make_microduck_ball_kick_see_env_cfg(),
+    play_env_cfg=make_microduck_ball_kick_see_env_cfg(play=True),
+    rl_cfg=MicroduckBallKickSeeRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

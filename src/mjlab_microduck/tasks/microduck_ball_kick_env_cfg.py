@@ -31,7 +31,9 @@ Task reward mass ~10 ≈ velocity's ~11, so the shared regularizer weights act
 at the same relative strength.
 """
 
+import dataclasses
 import math
+import os
 from copy import deepcopy
 
 # ── Kicking foot: "right" or "left" ───────────────────────────────────────────
@@ -619,6 +621,46 @@ def make_microduck_ball_kick_env_cfg(
     return cfg
 
 
+# ── BallKickSee: the kick knows where the ball is ──────────────────────────────
+# Why: the blind kick misses when the ball is >~1.5 cm off its spot (exam 2026-11-25: 3 cm sideways →
+# 20–30° off), and a scripted walker line-up only gets to ~2.8 cm. So the kick gets a noisy estimate of
+# the ball's offset from its spot (taken at reset, held: at the feet the ball is below the camera's view)
+# and trains on wider placement. Warm start from Pollen's ball_kick_right@2000.
+#   - Obs: head-command slot ← [dx, dy, 0, 0]. That slot was always zero for Pollen's kick → normalizer
+#     std 0 (eps 0.01) and untrained input weights; SEE_OBS_SCALE keeps ±4 cm at ~±1 after normalizing.
+#   - Placement: nominal x shifted to 0.105 so the toe never starts inside the ball (rear surface ≥
+#     0.08−0.035 = 0.045 > toe 0.034); width ramps (0.015, 0.02) → (0.025, 0.04) over 500 it.
+#   - The kick's own schedules are pinned to their final stage (Pollen's policy is past them).
+WARM_START = os.environ.get(microduck_mdp.WARM_START_ENV, "") not in ("", "0")
+SEE_NOMINAL = (0.105, -0.042)
+SEE_NOISE_STAGES = [(0, (0.015, 0.02)), (250, (0.025, 0.03)), (500, (0.025, 0.04))]  # (iteration, ± x, y)
+SEE_EST_STD = 0.01     # m, per axis (monocular ground-plane estimate at ~0.3 m)
+SEE_OBS_SCALE = 0.25
+
+
+def make_microduck_ball_kick_see_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    from mjlab_microduck.tasks.microduck_velstand_env_cfg import _collapse_curricula_to_final
+    cfg = make_microduck_ball_kick_env_cfg(play=play, kick_foot="right")
+    if WARM_START and not play:
+        _collapse_curricula_to_final(cfg)
+    rb = cfg.events["reset_ball"].params
+    rb["offset"], rb["noise_xy"] = SEE_NOMINAL, (SEE_NOISE_STAGES[-1][1] if play else SEE_NOISE_STAGES[0][1])
+    cfg.events["kick_ball_estimate"] = EventTermCfg(  # after reset_ball (dict order)
+        func=microduck_mdp.kick_ball_estimate_reset, mode="reset",
+        params={"nominal": SEE_NOMINAL, "noise_std": SEE_EST_STD},
+    )
+    cfg.observations["actor"].terms["head_command"] = ObservationTermCfg(
+        func=microduck_mdp.kick_ball_estimate_obs, scale=SEE_OBS_SCALE,
+    )
+    if not play:
+        cfg.curriculum["ball_placement"] = CurriculumTermCfg(
+            func=microduck_mdp.event_param_curriculum,
+            params={"event_name": "reset_ball", "param_stages": [
+                {"step": it * 24, "params": {"noise_xy": n}} for it, n in SEE_NOISE_STAGES]},
+        )
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 MicroduckBallKickRlCfg = RslRlOnPolicyRunnerCfg(
@@ -658,4 +700,9 @@ MicroduckBallKickRlCfg = RslRlOnPolicyRunnerCfg(
     save_interval=250,
     num_steps_per_env=24,
     max_iterations=10_000,
+)
+
+
+MicroduckBallKickSeeRlCfg = dataclasses.replace(
+    MicroduckBallKickRlCfg, experiment_name="ball_kick_see_right", run_name="ball_kick_see_right", max_iterations=1000,
 )

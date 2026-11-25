@@ -6069,7 +6069,8 @@ def reset_ball_in_front_of_foot(
 
     n = len(env_ids)
     off = torch.tensor(offset, device=env.device, dtype=torch.float).repeat(n, 1)
-    off += (torch.rand(n, 2, device=env.device) * 2.0 - 1.0) * noise_xy
+    # noise_xy: scalar (same ± on both axes) or (x, y) per axis.
+    off += (torch.rand(n, 2, device=env.device) * 2.0 - 1.0) * torch.as_tensor(noise_xy, device=env.device, dtype=torch.float)
 
     pose = torch.zeros(n, 7, device=env.device)
     pose[:, 0] = root[:, 0] + cos_y * off[:, 0] - sin_y * off[:, 1]
@@ -6084,6 +6085,44 @@ def reset_ball_in_front_of_foot(
     kick_dir = _ball_kick_dir(env)
     kick_dir[env_ids, 0] = cos_y
     kick_dir[env_ids, 1] = sin_y
+
+
+def kick_ball_estimate_reset(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    nominal: tuple = (0.105, -0.042),
+    noise_std: float = 0.01,
+    asset_name: str = "ball",
+):
+    """Store a noisy estimate of where the ball sits relative to its nominal kick spot (robot yaw frame).
+
+    Taken once at reset and held for the episode: the kick happens with the ball at the feet, below the
+    camera's view, so the policy acts on where the ball was seen just before (BallKickSee). Must run
+    AFTER the ball reset event; reads qpos like reset_ball_in_front_of_foot.
+    """
+    if env_ids is None or len(env_ids) == 0:
+        return
+    env_ids = env_ids.to(env.device)
+    robot: Entity = env.scene["robot"]
+    ball: Entity = env.scene[asset_name]
+    r = env.sim.data.qpos[env_ids][:, robot.indexing.free_joint_q_adr]
+    b = env.sim.data.qpos[env_ids][:, ball.indexing.free_joint_q_adr]
+    qw, qx, qy, qz = r[:, 3], r[:, 4], r[:, 5], r[:, 6]
+    yaw = torch.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+    dx, dy = b[:, 0] - r[:, 0], b[:, 1] - r[:, 1]
+    est = torch.stack([torch.cos(yaw) * dx + torch.sin(yaw) * dy - nominal[0],
+                       -torch.sin(yaw) * dx + torch.cos(yaw) * dy - nominal[1]], dim=1)
+    if not hasattr(env, "_kick_ball_est"):
+        env._kick_ball_est = torch.zeros(env.num_envs, 2, device=env.device)
+    env._kick_ball_est[env_ids] = est + torch.randn_like(est) * noise_std
+
+
+def kick_ball_estimate_obs(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """ACTOR obs, 4D (head-command slot layout): [dx, dy, 0, 0] = held ball estimate - nominal spot (m)."""
+    out = torch.zeros(env.num_envs, 4, device=env.device)
+    if hasattr(env, "_kick_ball_est"):
+        out[:, :2] = env._kick_ball_est
+    return out
 
 
 def ball_forward_velocity(
