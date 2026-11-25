@@ -20,6 +20,8 @@ uv run publish --task <TASK_ID> --wandb-run-path <...> --checkpoint N --repo <us
                                                     # → HF Hub repo (policy.onnx + schema-2 manifest.json + README) the daemon loads via `robotctl policy add`
 uv run scripts/infer_policy.py --walking out.onnx   # CPU MuJoCo deployment rehearsal (BAM M6 actuators as in training; --no-bam = XML PD)
 uv run --with pytest pytest tests/
+sh scripts/metal/setup.sh                           # once: .venv-metal = eval stack on the Apple GPU (~5x faster, frees the CPU)
+.venv-metal/bin/python scripts/skill_exam.py <ckpt.pt> [<ckpt.pt> ...] <skill>   # local evals: use this, ALL ckpts in one call
 ```
 
 A 5-iteration smoke test at 64 envs catches ~95% of config errors for cents.
