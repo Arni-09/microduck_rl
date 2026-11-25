@@ -1,6 +1,6 @@
 """Line-up + kick exam: scripted approach on the walker, then hand over to the (blind) kick policy.
 
-  uv run scripts/lineup_exam.py <walk.pt> <kick_right.pt> [aim_deg]
+  uv run scripts/lineup_exam.py <walk.pt> <kick_right.pt> [aim_deg] [--see]   # --see: BallKickSee policy
 
 Each robot gets a ball at a random spot 0.4-1.0 m away (any bearing) and a random target direction.
 Phase 1 (walker, <= 25 s): a scripted controller walks around the ball (orbit at R_ORBIT, never through
@@ -27,7 +27,7 @@ def wrap(a):
     return torch.atan2(torch.sin(a), torch.cos(a))
 
 
-def main(walk_ckpt, kick_ckpt, aim_deg):
+def main(walk_ckpt, kick_ckpt, aim_deg, see=False):
     import torch
     from dataclasses import asdict
     from mjlab.envs import ManagerBasedRlEnv
@@ -42,7 +42,12 @@ def main(walk_ckpt, kick_ckpt, aim_deg):
     target = (torch.rand(N, generator=g) * 2 - 1) * math.pi  # world-frame target direction
     aim = target + math.radians(aim_deg)
 
-    cfg = make_microduck_ball_kick_env_cfg(play=True, kick_foot="right")
+    from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import SEE_NOMINAL, make_microduck_ball_kick_see_env_cfg
+    global KICK_SPOT
+    if see:
+        KICK_SPOT = SEE_NOMINAL
+    kick_task = "Mjlab-BallKickSee-Flat-MicroDuck" if see else "Mjlab-BallKick-Flat-MicroDuck"
+    cfg = make_microduck_ball_kick_see_env_cfg(play=True) if see else make_microduck_ball_kick_env_cfg(play=True, kick_foot="right")
     cfg.scene.num_envs = N
     cfg.episode_length_s = APPROACH_S + SETTLE_S + KICK_S + 2
     cfg.events.pop("push_robot", None)
@@ -64,7 +69,7 @@ def main(walk_ckpt, kick_ckpt, aim_deg):
     cfg.events["reset_ball"].func, cfg.events["reset_ball"].params = place, {}
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu"))
     pols = []
-    for ckpt, task in ((walk_ckpt, "Mjlab-Velocity-Flat-MicroDuck"), (kick_ckpt, "Mjlab-BallKick-Flat-MicroDuck")):
+    for ckpt, task in ((walk_ckpt, "Mjlab-Velocity-Flat-MicroDuck"), (kick_ckpt, kick_task)):
         r = load_runner_cls("Mjlab-BallKick-Flat-MicroDuck")(env, asdict(load_rl_cfg(task)), device="cpu")
         r.load(ckpt, load_cfg={"actor": True}, strict=False, map_location="cpu")
         pols.append(r.get_inference_policy(device="cpu"))
@@ -133,6 +138,11 @@ def main(walk_ckpt, kick_ckpt, aim_deg):
             push = torch.where(to_kick, (b - ball0).norm(dim=1), push)
             ball_at_kick = torch.where(to_kick[:, None], b, ball_at_kick)
             phase, t_phase = torch.where(to_kick, 2, phase), torch.where(to_kick, 0.0, t_phase)
+            if see:  # the ball estimate is taken at handover (noisy, ±1 cm), zero while the walker drives
+                if not hasattr(u, "_kick_ball_est"):
+                    u._kick_ball_est = torch.zeros(N, 2)
+                est = torch.where(to_kick[:, None], err[:, :2] + torch.randn(N, 2) * 0.01, u._kick_ball_est)
+                u._kick_ball_est = torch.where((phase == 2)[:, None], est, 0.0)
 
             moving = phase == 0
             twist.vel_command_b[:, 0] = torch.where(moving, vx, 0.0)
@@ -167,5 +177,6 @@ if __name__ == "__main__":
     import torch
     torch.set_num_threads(4)
     import mjlab_microduck.tasks  # noqa: F401
-    walk, kick, *aim = sys.argv[1:]
-    main(walk, kick, float(aim[0]) if aim else 8.0)
+    args = [a for a in sys.argv[1:] if a != "--see"]
+    walk, kick, *aim = args
+    main(walk, kick, float(aim[0]) if aim else 8.0, see="--see" in sys.argv)

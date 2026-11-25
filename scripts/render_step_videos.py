@@ -29,13 +29,16 @@ from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = Path("/Users/arni/Documents/folio/src/private/microduck/videos")
+OUT = ROOT.parent / "renders"  # then copied into folio src/private/microduck/videos/
 W, H = 960, 540
 THROTTLE_TASKS = {"Mjlab-Velocity-Flat-MicroDuck-Rollers", "Mjlab-Velocity-Swizzle-MicroDuck"}
 BAR_MAX = 0.8  # m/s, right end of the speed bar
 
 DRIBBLE = [(3, "stand", 0, 0), (4, "forward 0.2", 0.2, 0), (4, "forward 0.3", 0.3, 0),
            (4, "forward 0.2", 0.2, 0), (3, "stop", 0, 0)]
+DRIBBLE_TURN = [(2, "stand", 0, 0), (3, "forward 0.2", 0.2, 0), (3, "forward 0.2 + turn left 0.4", 0.2, 0.4),
+                (3, "forward 0.2 + turn right 0.4", 0.2, -0.4), (3, "forward 0.3", 0.3, 0)]
+BALL_CAM = (1.0, 140.0)
 GLIDE = [(2, "stand", 0, 0), (5, "throttle 0.5, straight", 0.5, 0),
          (5, "throttle 0.5, heading +45° (left)", 0.5, 45), (6, "throttle 0.5, heading -45° (right)", 0.5, -45)]
 
@@ -46,7 +49,18 @@ CLIPS = {
         (3, "forward 0.3 + turn right", 0.3, -0.5), (4, "turn on the spot", 0, 0.8), (3, "stop", 0, 0)]),
     "legs-2-dribble": ("Legs 2 · Dribble", "Mjlab-Dribble-Flat-MicroDuck", "dribble-legs-seed1/model_9999.pt",
                        DRIBBLE, (1.0, 140.0)),
-    # "legs-3-dribble2": ("Legs 3 · Dribble 2", "Mjlab-Dribble2-Flat-MicroDuck", "<run>/model_<N>.pt", DRIBBLE[:3] + [(3, "forward 0.2 + turn left", 0.2, 0.4), (3, "forward 0.2 + turn right", 0.2, -0.4), (3, "stop", 0, 0)], (1.0, 140.0)),
+    "legs-3-dribble2": ("Legs 3 · Dribble v2", "Mjlab-Dribble2-Flat-MicroDuck", "dribble2-seed1/model_2999.pt", DRIBBLE_TURN, BALL_CAM),
+    "legs-3b-dribble3": ("Legs 3b · Dribble v3", "Mjlab-Dribble3-Flat-MicroDuck", "dribble3-seed1/model_2999.pt", DRIBBLE_TURN, BALL_CAM),
+    "legs-3c-dribble4": ("Legs 3c · Turn-gate", "Mjlab-Dribble4-Flat-MicroDuck", "dribble4-walk-seed1-c3/model_1497.pt", DRIBBLE_TURN, BALL_CAM),
+    "legs-3d-dribble5": ("Legs 3d · Dribble v5", "Mjlab-Dribble5-Flat-MicroDuck", "dribble5-seed1/model_499.pt", DRIBBLE_TURN, BALL_CAM),
+    "legs-3e-dribble6": ("Legs 3e · Dribble v6", "Mjlab-Dribble6-Flat-MicroDuck", "dribble6-seed1/model_499.pt", DRIBBLE_TURN, BALL_CAM),
+    "legs-3f-dribble7": ("Legs 3f · Dribble v7", "Mjlab-Dribble7-Flat-MicroDuck", "dribble7-seed1/model_499.pt", DRIBBLE_TURN, BALL_CAM),
+    "legs-3g-turn-tightgate": ("Legs 3g · Tight gate", "Mjlab-DribbleTurnTightGate-Flat-MicroDuck",
+                               "dribble-turn-tightgate-from-turngate1497-s1/model_499.pt", DRIBBLE_TURN, BALL_CAM),
+    "legs-5-kick": ("Legs 5 · Kick-see (500 it)", "Mjlab-BallKickSee-Flat-MicroDuck", "kick-see-from-pollenkick2000-s1/model_499.pt",
+                    [(10, "kick (new ball every 5 s)", 0, 0)], (0.9, 140.0)),
+    "legs-6-getup": ("Legs 6 · Get up (Pollen)", "Mjlab-StandUp-Flat-MicroDuck", "pollen-stand/model_9750.pt",
+                     [(12, "get up (new fall every 6 s)", 0, 0)], (1.0, 120.0)),
     "skates-1-stride": ("Skates 1 · Stride", "Mjlab-Velocity-Flat-MicroDuck-Rollers", "skate-seed1/model_9999.pt", [
         (3, "stand", 0, 0), (7, "throttle 0.3", 0.3, 0), (8, "throttle 0.6", 0.6, 0)]),
     "skates-2-glide": ("Skates 2 · Glide", "Mjlab-Velocity-Swizzle-MicroDuck", "swizzle-seed1/model_5999.pt", GLIDE),
@@ -105,6 +119,8 @@ def render(step_id: str) -> Path:
     cfg = load_env_cfg(task, play=True)
     cfg.scene.num_envs = 1
     cfg.events.pop("push_robot", None)
+    for c in [c for c, t in cfg.curriculum.items() if t.params.get("event_name") == "push_robot"]:
+        cfg.curriculum.pop(c)  # push schedule needs the push event
     tw = cfg.commands["twist"]
     tw.resampling_time_range = (1e9, 1e9)  # never pick a random command
     tw.rel_standing_envs = tw.rel_heading_envs = tw.rel_world_envs = tw.rel_forward_envs = 0.0  # else cmd gets overwritten

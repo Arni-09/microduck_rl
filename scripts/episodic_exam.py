@@ -1,6 +1,7 @@
 """Exam for the one-shot skills: kick and get-up (CPU, headless, niced).
 
   uv run scripts/episodic_exam.py kick <ckpt.pt> right|left
+  uv run scripts/episodic_exam.py kick-see <ckpt.pt>          # BallKickSee (right foot, sees the ball offset)
   uv run scripts/episodic_exam.py getup <ckpt.pt>
 
 kick:  the ball is placed off its trained spot by a fixed error per row (the line-up error a scripted
@@ -17,6 +18,8 @@ import sys
 REPS = 16
 KICK_ROWS = [(0.0, 0.0), (0.015, 0.0), (-0.015, 0.0), (0.0, 0.015), (0.0, -0.015),
              (0.0, 0.03), (0.0, -0.03), (0.03, 0.0)]  # ball error (forward, left) in metres
+SEE_ROWS = [(0.0, 0.0), (0.025, 0.0), (-0.025, 0.0), (0.0, 0.02), (0.0, -0.02), (0.0, 0.04), (0.0, -0.04),
+            (0.02, 0.03), (-0.02, -0.03)]  # BallKickSee's trained range: ±2.5 cm forward, ±4 cm sideways
 GETUP_ROWS = ["face_down", "face_up", "sitting"]
 KICK_STEPS, GETUP_STEPS = 240, 290  # just under the 5 s / 6 s episodes (no auto-reset mid-measure)
 STAND_Z, STAND_TILT = 0.10, math.radians(25)
@@ -40,13 +43,15 @@ def load_policy(env, task, ckpt):
     return runner.get_inference_policy(device="cpu")
 
 
-def kick(ckpt, foot):
+def kick(ckpt, foot, see=False):
     import torch
     from mjlab_microduck.tasks import mdp
     from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import make_microduck_ball_kick_env_cfg
-    task = "Mjlab-BallKick-Flat-MicroDuck"
-    err = torch.tensor(KICK_ROWS).repeat_interleave(REPS, 0)  # (N, 2) per-robot placement error
-    cfg = make_microduck_ball_kick_env_cfg(play=True, kick_foot=foot)
+    from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import make_microduck_ball_kick_see_env_cfg
+    rows = SEE_ROWS if see else KICK_ROWS
+    task = "Mjlab-BallKickSee-Flat-MicroDuck" if see else "Mjlab-BallKick-Flat-MicroDuck"
+    err = torch.tensor(rows).repeat_interleave(REPS, 0)  # (N, 2) per-robot placement error
+    cfg = make_microduck_ball_kick_see_env_cfg(play=True) if see else make_microduck_ball_kick_env_cfg(play=True, kick_foot=foot)
     p = cfg.events["reset_ball"].params
     nominal = p["offset"]
 
@@ -87,7 +92,7 @@ def kick(ckpt, foot):
     print(f"\nkick exam  {ckpt}  foot={foot}  ({REPS} robots per row, {KICK_STEPS / 50:.1f} s, no pushes)")
     print(f"{'ball error fwd/left':>20} {'travel':>8} {'dir err (+=left)':>17} {'|err| max':>9} {'falls':>6}  result")
     ok_all = True
-    for i, (ex, ey) in enumerate(KICK_ROWS):
+    for i, (ex, ey) in enumerate(rows):
         s = slice(i * REPS, (i + 1) * REPS)
         t, a, f = travel[s].mean().item(), ang[s], fell[s].float().mean().item()
         ok = a.abs().max().item() <= 10 and travel[s].min().item() >= 0.5 and f == 0
@@ -133,4 +138,7 @@ if __name__ == "__main__":
     torch.set_num_threads(4)
     import mjlab_microduck.tasks  # noqa: F401
     skill, ckpt, *rest = sys.argv[1:]
-    kick(ckpt, rest[0]) if skill == "kick" else getup(ckpt)
+    if skill == "getup":
+        getup(ckpt)
+    else:
+        kick(ckpt, rest[0] if rest else "right", see=skill == "kick-see")
