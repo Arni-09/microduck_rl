@@ -109,6 +109,12 @@ uv sync --no-progress || {
     uv sync --no-progress
 }
 
+if [ -n "${MICRODUCK_JOB_CMD:-}" ]; then
+    # Non-training job (e.g. scripts/eval_fixed_worlds.py) on the same GPU image.
+    echo "[bootstrap] running MICRODUCK_JOB_CMD: $MICRODUCK_JOB_CMD"
+    exec bash -c "$MICRODUCK_JOB_CMD"
+fi
+
 echo "[bootstrap] launching checkpoint uploader"
 mkdir -p logs/rsl_rl
 nohup uv run python scripts/hf/uploader.py > /tmp/uploader.log 2>&1 &
@@ -379,6 +385,9 @@ def submit(argv: list[str]) -> int:
     # behaves like the local run.
     if os.environ.get("MICRODUCK_WARM_START"):
         env["MICRODUCK_WARM_START"] = os.environ["MICRODUCK_WARM_START"]
+    for k in ("MICRODUCK_HEAVY_DR", "MICRODUCK_JOB_CMD"):
+        if os.environ.get(k):
+            env[k] = os.environ[k]
     init_local: Path | None = None
     if args.init_checkpoint:
         if args.init_checkpoint.startswith(HF_REF_PREFIX):

@@ -17,6 +17,7 @@ gait/feet terms, curriculum-ramped action-rate smoothing), with:
 """
 
 import math
+import os
 from copy import deepcopy
 
 NUM_STEPS_PER_ENV = 24
@@ -85,6 +86,19 @@ IMU_ORIENTATION_RANDOMIZATION_ANGLE = 6.0  # up-to-6° random-axis IMU mounting 
 ENCODER_BIAS_RANGE = (-0.015, 0.015)  # ±0.86° per-joint encoder offset (constant per env)
 BASE_ORIENTATION_MAX_PITCH_DEG = 10.0  # ±10° forward/backward tilt at episode start
 BASE_ORIENTATION_MAX_ROLL_DEG = 5.0  # ±5° side-to-side tilt at episode start
+FOOT_FRICTION_RANGE = (0.7, 1.3)  # Grippier footpad — narrowed from (0.3, 1.2)
+
+# Stage 4 experiment (rl-curriculum.md): MICRODUCK_HEAVY_DR=1 widens the physics DR so the
+# robot's own dynamics differ enough between envs that inferring them (obs history) can pay.
+# Unset = the production recipe above, unchanged. Forwarded into HF Jobs by hf_jobs.py.
+HEAVY_DR = os.environ.get("MICRODUCK_HEAVY_DR", "") not in ("", "0")
+if HEAVY_DR:
+    ENABLE_KP_RANDOMIZATION = True
+    KP_RANDOMIZATION_RANGE = (0.8, 1.2)                # motor strength ±20% (off in production)
+    MASS_INERTIA_RANDOMIZATION_RANGE = (0.85, 1.15)    # ±5% → ±15%
+    JOINT_FRICTION_RANDOMIZATION_RANGE = (0.6, 1.4)    # ±10% → ±40%
+    ARMATURE_RANDOMIZATION_RANGE = (0.7, 1.3)          # ±10% → ±30%
+    FOOT_FRICTION_RANGE = (0.5, 1.5)                   # 0.7–1.3 → 0.5–1.5
 
 import mujoco as _mujoco
 import mjlab.terrains as terrain_gen
@@ -374,7 +388,7 @@ def make_microduck_velocity_env_cfg(
     cfg.events["foot_friction"].params[
         "asset_cfg"
     ].geom_names = foot_frictions_geom_names
-    cfg.events["foot_friction"].params["ranges"] = (0.7, 1.3)  # Grippier footpad — narrowed from (0.3, 1.2)
+    cfg.events["foot_friction"].params["ranges"] = FOOT_FRICTION_RANGE
     # Terminate environments that have gone numerically unstable (NaN physics).
     # MuJoCo can produce NaN joint positions on extreme contact impulses.
     # Terminating immediately resets to a valid state before NaN propagates
