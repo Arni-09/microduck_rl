@@ -59,6 +59,8 @@ from .microduck_dribble_env_cfg import (
     MicroduckDribble6RlCfg,
     MicroduckDribble7RlCfg,
     MicroduckDribbleTurnTightGateRlCfg,
+    MicroduckDribbleTurnGateSymRlCfg,
+    make_microduck_dribble_turngate_sym_env_cfg,
     MicroduckDribbleRlCfg,
 )
 from .microduck_sitstand_env_cfg import (
@@ -237,6 +239,14 @@ register_mjlab_task(
     env_cfg=make_microduck_dribble_turn_tightgate_env_cfg(),
     play_env_cfg=make_microduck_dribble_turn_tightgate_env_cfg(play=True),
     rl_cfg=MicroduckDribbleTurnTightGateRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-DribbleTurnGateSym-Flat-MicroDuck",
+    env_cfg=make_microduck_dribble_turngate_sym_env_cfg(),
+    play_env_cfg=make_microduck_dribble_turngate_sym_env_cfg(play=True),
+    rl_cfg=MicroduckDribbleTurnGateSymRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

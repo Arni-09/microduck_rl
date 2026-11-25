@@ -73,7 +73,7 @@ from mjlab_microduck.tasks.microduck_velocity_env_cfg import (
     make_microduck_velocity_env_cfg,
 )
 from mjlab_microduck.tasks.microduck_velstand_env_cfg import _collapse_curricula_to_final
-from mjlab_microduck.tasks.symmetry import PpoWithSymmetryCfg
+from mjlab_microduck.tasks.symmetry import DRIBBLE_SYMMETRY_CFG, PpoWithSymmetryCfg
 
 # Warm start from a trained walk (see docstring) — keyed off the SAME env var
 # as mdp.py Patch 5 (forwarded into HF Jobs), so "curricula collapsed" and
@@ -411,4 +411,22 @@ MicroduckDribbleTurnTightGateRlCfg = dataclasses.replace(
 )
 MicroduckDribble6RlCfg = dataclasses.replace(
     MicroduckDribbleRlCfg, experiment_name="dribble6", run_name="dribble6", max_iterations=500,
+)
+
+
+# Turn-gate + mirror symmetry. Every dribbler since dribble4 turns right more than left (turn-gate@1497 at ±0.4:
+# +0.13 / -0.18; dribble7 lost left turns almost completely) and symmetry was off ("ball obs not in the mirror table").
+# ONE change vs continuing turn-gate: the mirror loss (walk's coefficient) with the ball's y negated. Turn range at its
+# final ±0.6 from step 0 = where turn-gate-c3 already was (warm start would otherwise restart it at ±0.15).
+def make_microduck_dribble_turngate_sym_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_dribble4_env_cfg(play=play)
+    if not play:
+        cfg.curriculum["turn_range"].params["velocity_stages"] = [{**TURN_STAGES_FAST[-1], "step": 0}]
+    return cfg
+
+
+MicroduckDribbleTurnGateSymRlCfg = dataclasses.replace(
+    MicroduckDribbleRlCfg, experiment_name="dribble_turngate_sym", run_name="dribble_turngate_sym",
+    max_iterations=500,
+    algorithm=dataclasses.replace(MicroduckDribbleRlCfg.algorithm, symmetry_cfg=DRIBBLE_SYMMETRY_CFG),
 )

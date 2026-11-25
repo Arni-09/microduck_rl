@@ -94,20 +94,25 @@ _OBS_SIGN: list[float] = (
     + [1.0, -1.0, 1.0, -1.0, 1.0, -1.0]  # body: negate y, roll, yaw
 )
 
-# Cache tensors per device to avoid reallocating on every call
-_cache: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+# Dribble envs carry the ball [x, y, visible, 0] (yaw frame) in the head-command slot:
+# mirroring negates the ball's y only.
+_DRIBBLE_OBS_SIGN: list[float] = _OBS_SIGN[:51] + [1.0, -1.0, 1.0, 1.0] + _OBS_SIGN[55:]
+
+# Cache tensors per (device, sign table) to avoid reallocating on every call
+_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
 def _get_tensors(
-    device: torch.device,
+    device: torch.device, obs_sign_list: list[float] = _OBS_SIGN,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    if device not in _cache:
+    key = (device, id(obs_sign_list))
+    if key not in _cache:
         obs_perm = torch.tensor(_OBS_PERM, dtype=torch.long, device=device)
-        obs_sign = torch.tensor(_OBS_SIGN, dtype=torch.float32, device=device)
+        obs_sign = torch.tensor(obs_sign_list, dtype=torch.float32, device=device)
         act_perm = torch.tensor(_JOINT_PERM, dtype=torch.long, device=device)
         act_sign = torch.tensor(_JOINT_SIGN, dtype=torch.float32, device=device)
-        _cache[device] = (obs_perm, obs_sign, act_perm, act_sign)
-    return _cache[device]
+        _cache[key] = (obs_perm, obs_sign, act_perm, act_sign)
+    return _cache[key]
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +124,7 @@ def microduck_vel_symmetry(
     env,
     obs: TensorDict | None,
     actions: torch.Tensor | None,
+    _obs_sign: list[float] = _OBS_SIGN,
 ) -> tuple[TensorDict | None, torch.Tensor | None]:
     """Bilateral symmetry augmentation / mirror function for the microduck vel env.
 
@@ -142,7 +148,7 @@ def microduck_vel_symmetry(
 
     if obs is not None:
         actor_orig: torch.Tensor = obs["actor"]  # [B, 51]
-        obs_perm, obs_sign, _, _ = _get_tensors(actor_orig.device)
+        obs_perm, obs_sign, _, _ = _get_tensors(actor_orig.device, _obs_sign)
         actor_sym = actor_orig[:, obs_perm] * obs_sign
 
         critic_orig: torch.Tensor = obs["critic"]
@@ -167,3 +173,14 @@ def microduck_vel_symmetry(
         aug_actions = torch.cat([actions, actions_sym], dim=0)
 
     return aug_obs, aug_actions
+
+
+def microduck_dribble_symmetry(env, obs, actions):
+    """microduck_vel_symmetry for the dribble envs (ball y negated in the head-command slot)."""
+    return microduck_vel_symmetry(env, obs, actions, _DRIBBLE_OBS_SIGN)
+
+
+DRIBBLE_SYMMETRY_CFG = {
+    **SYMMETRY_CFG,
+    "data_augmentation_func": "mjlab_microduck.tasks.symmetry.microduck_dribble_symmetry",
+}
