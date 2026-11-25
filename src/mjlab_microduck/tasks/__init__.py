@@ -59,6 +59,14 @@ from .microduck_velocity_swizzle_env_cfg import (
     make_microduck_velocity_swizzle_env_cfg,
     MicroduckSwizzleRlCfg,
 )
+from .microduck_velocity_skate_speed_env_cfg import (
+    make_microduck_velocity_stride2_env_cfg,
+    make_microduck_velocity_swizzle_speed_env_cfg,
+    make_microduck_velocity_swizzle_speed2_env_cfg,
+    MicroduckStride2RlCfg,
+    MicroduckSwizzleSpeedRlCfg,
+    MicroduckSwizzleSpeed2RlCfg,
+)
 from .microduck_roller_crouch_env_cfg import (
     make_microduck_roller_crouch_env_cfg,
     MicroduckRollerCrouchRlCfg,
@@ -201,6 +209,30 @@ register_mjlab_task(
     env_cfg=make_microduck_velocity_swizzle_env_cfg(),
     play_env_cfg=make_microduck_velocity_swizzle_env_cfg(play=True),
     rl_cfg=MicroduckSwizzleRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Skates with a TARGET-SPEED command (not throttle) and contact-gated wheel rewards.
+register_mjlab_task(
+    task_id="Mjlab-Velocity-SwizzleSpeed-MicroDuck",
+    env_cfg=make_microduck_velocity_swizzle_speed_env_cfg(),
+    play_env_cfg=make_microduck_velocity_swizzle_speed_env_cfg(play=True),
+    rl_cfg=MicroduckSwizzleSpeedRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+# Same, second try: strict + coarse speed reward, small speed steps (warm start from it 1750).
+register_mjlab_task(
+    task_id="Mjlab-Velocity-SwizzleSpeed2-MicroDuck",
+    env_cfg=make_microduck_velocity_swizzle_speed2_env_cfg(),
+    play_env_cfg=make_microduck_velocity_swizzle_speed2_env_cfg(play=True),
+    rl_cfg=MicroduckSwizzleSpeed2RlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+register_mjlab_task(
+    task_id="Mjlab-Velocity-Stride2-MicroDuck",
+    env_cfg=make_microduck_velocity_stride2_env_cfg(),
+    play_env_cfg=make_microduck_velocity_stride2_env_cfg(play=True),
+    rl_cfg=MicroduckStride2RlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
