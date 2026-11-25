@@ -1,0 +1,209 @@
+"""Render one showcase mp4 per training step: scripted commands + a HUD of asked vs actual motion.
+
+  uv run scripts/render_step_videos.py [step-id ...]     # default: every clip in CLIPS
+
+Writes OUT/<step-id>.mp4 (H.264, yuv420p, faststart, 960x540, 50 fps). One robot, no shoves,
+tracking camera that slowly follows the robot's heading (3/4 front view).
+Blue arrow = asked, yellow arrow = actual velocity (0.5 s average).
+Add a clip = add one CLIPS line. Segment = (seconds, label, forward, turn):
+  forward: m/s, or push throttle on THROTTLE_TASKS;
+  turn:    rad/s (+ = left) on tasks without a heading target (walk, dribble),
+           target heading in degrees from the start heading (+ = left) on heading tasks
+           (Swizzle*), ignored where the task disables heading (Rollers, Stride2).
+Episodes time out at 20 s, so keep a clip's segments under 20 s.
+"""
+import math
+import sys
+from collections import deque
+from dataclasses import asdict
+from pathlib import Path
+
+import imageio.v2 as imageio
+import numpy as np
+import torch
+from PIL import Image, ImageDraw, ImageFont
+
+import mjlab_microduck.tasks  # noqa: F401
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.rl import RslRlVecEnvWrapper
+from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = Path("/Users/arni/Documents/folio/src/private/microduck/videos")
+W, H = 960, 540
+THROTTLE_TASKS = {"Mjlab-Velocity-Flat-MicroDuck-Rollers", "Mjlab-Velocity-Swizzle-MicroDuck"}
+BAR_MAX = 0.8  # m/s, right end of the speed bar
+
+DRIBBLE = [(3, "stand", 0, 0), (4, "forward 0.2", 0.2, 0), (4, "forward 0.3", 0.3, 0),
+           (4, "forward 0.2", 0.2, 0), (3, "stop", 0, 0)]
+GLIDE = [(2, "stand", 0, 0), (5, "throttle 0.5, straight", 0.5, 0),
+         (5, "throttle 0.5, heading +45° (left)", 0.5, 45), (6, "throttle 0.5, heading -45° (right)", 0.5, -45)]
+
+# step id: (title, task, checkpoint under ckpts/, segments[, (camera distance m, azimuth deg from the robot's heading)])
+CLIPS = {
+    "legs-1-walk": ("Legs 1 · Walk", "Mjlab-Velocity-Flat-MicroDuck", "walk-38250/model_38250.pt", [
+        (3, "stand", 0, 0), (3, "forward 0.2", 0.2, 0), (3, "forward 0.3 + turn left", 0.3, 0.5),
+        (3, "forward 0.3 + turn right", 0.3, -0.5), (4, "turn on the spot", 0, 0.8), (3, "stop", 0, 0)]),
+    "legs-2-dribble": ("Legs 2 · Dribble", "Mjlab-Dribble-Flat-MicroDuck", "dribble-legs-seed1/model_9999.pt",
+                       DRIBBLE, (1.0, 140.0)),
+    # "legs-3-dribble2": ("Legs 3 · Dribble 2", "Mjlab-Dribble2-Flat-MicroDuck", "<run>/model_<N>.pt", DRIBBLE[:3] + [(3, "forward 0.2 + turn left", 0.2, 0.4), (3, "forward 0.2 + turn right", 0.2, -0.4), (3, "stop", 0, 0)], (1.0, 140.0)),
+    "skates-1-stride": ("Skates 1 · Stride", "Mjlab-Velocity-Flat-MicroDuck-Rollers", "skate-seed1/model_9999.pt", [
+        (3, "stand", 0, 0), (7, "throttle 0.3", 0.3, 0), (8, "throttle 0.6", 0.6, 0)]),
+    "skates-2-glide": ("Skates 2 · Glide", "Mjlab-Velocity-Swizzle-MicroDuck", "swizzle-seed1/model_5999.pt", GLIDE),
+    "skates-3-glide-c2": ("Skates 3 · Glide (more training)", "Mjlab-Velocity-Swizzle-MicroDuck",
+                          "swizzle-seed1-c2/model_11998.pt", GLIDE),
+    "skates-4-speed": ("Skates 4 · Speed", "Mjlab-Velocity-SwizzleSpeed-MicroDuck", "swizzlespeed-seed1/model_1750.pt", [
+        (2, "stand", 0, 0), (3, "0.2 m/s", 0.2, 0), (3, "0.4 m/s", 0.4, 0), (3, "0.5 m/s", 0.5, 0),
+        (4, "0.5 m/s, heading +90° (left)", 0.5, 90), (4, "0.5 m/s, heading back to 0°", 0.5, 0)]),
+    "skates-5-stride2": ("Skates 5 · Stride 2", "Mjlab-Velocity-Stride2-MicroDuck", "stride2-seed1/model_5999.pt", [
+        (2, "stand", 0, 0), (5, "0.2 m/s", 0.2, 0), (5, "0.4 m/s", 0.4, 0), (6, "0.6 m/s", 0.6, 0)]),
+    "skates-6-speed2": ("Skates 6 · Speed 2", "Mjlab-Velocity-SwizzleSpeed2-MicroDuck",
+                        "swizzlespeed2-seed1/model_2499.pt", [
+        (2, "stand", 0, 0), (5, "0.1 m/s", 0.1, 0), (4, "0.3 m/s", 0.3, 0),
+        (3, "0.3 m/s, heading +30° (left)", 0.3, 30), (5, "0.6 m/s, heading +30°", 0.6, 30)]),
+}
+
+
+def font(size: int):
+    try:
+        return ImageFont.truetype("/System/Library/Fonts/Menlo.ttc", size)
+    except OSError:
+        return ImageFont.load_default(size=size)
+
+
+F_BIG, F = font(22), font(18)
+
+
+def yaw_of(q: torch.Tensor) -> float:
+    w, x, y, z = q.tolist()
+    return math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+
+
+def hud(frame: np.ndarray, lines: list[str], asked: float | None, actual: float, legend: str) -> np.ndarray:
+    img = Image.fromarray(frame).convert("RGBA")
+    over = Image.new("RGBA", img.size)
+    d = ImageDraw.Draw(over)
+    wbox = max(430, 32 + max(d.textlength(s, font=F_BIG if i == 0 else F) for i, s in enumerate(lines)))
+    d.rounded_rectangle((8, 8, wbox, 22 + 26 * len(lines) + 30), 10, fill=(0, 0, 0, 120))
+    for i, s in enumerate(lines):
+        d.text((20, 16 + 26 * i), s, font=F_BIG if i == 0 else F, fill=(255, 255, 255, 255))
+    # speed bar: yellow fill = actual, white tick = asked
+    x0, x1, y = 20, 418, 22 + 26 * len(lines)
+    d.rectangle((x0, y, x1, y + 14), outline=(200, 200, 200, 255))
+    d.rectangle((x0, y, x0 + (x1 - x0) * min(max(actual, 0), BAR_MAX) / BAR_MAX, y + 14), fill=(255, 220, 0, 230))
+    if asked is not None:
+        xa = x0 + (x1 - x0) * min(max(asked, 0), BAR_MAX) / BAR_MAX
+        d.rectangle((xa - 2, y - 5, xa + 2, y + 19), fill=(255, 255, 255, 255))
+    d.text((26, H - 34), legend, font=F, fill=(255, 255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0, 255))
+    return np.asarray(Image.alpha_composite(img, over).convert("RGB"))
+
+
+def render(step_id: str) -> Path:
+    title, task, ckpt, segs, *cam = CLIPS[step_id]
+    dist, az = cam[0] if cam else (0.9, 120.0)
+    throttle = task in THROTTLE_TASKS
+    cfg = load_env_cfg(task, play=True)
+    cfg.scene.num_envs = 1
+    cfg.events.pop("push_robot", None)
+    tw = cfg.commands["twist"]
+    tw.resampling_time_range = (1e9, 1e9)  # never pick a random command
+    tw.rel_standing_envs = tw.rel_heading_envs = tw.rel_world_envs = tw.rel_forward_envs = 0.0  # else cmd gets overwritten
+    for c in ("speed_range", "standing_envs"):  # the checkpoint's step counter would rewrite the command range
+        cfg.curriculum.pop(c, None)
+    if "head_pose_range" in cfg.curriculum:  # look straight ahead (dribble keeps its own look-down target)
+        cfg.curriculum.pop("head_pose_range")
+        cfg.commands["head_pose"].ranges = ((0.0, 0.0),) * 4
+    tw.debug_vis, tw.viz.scale, tw.viz.z_offset = True, 0.5, 0.15  # arrows 15 cm above the trunk, just over the head
+    cfg.viewer.width, cfg.viewer.height = W, H
+    cfg.viewer.distance, cfg.viewer.elevation = dist, -25.0
+
+    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu", render_mode="rgb_array"))
+    runner = load_runner_cls(task)(env, asdict(load_rl_cfg(task)), device="cpu")
+    runner.load(str(ROOT / "ckpts" / ckpt), load_cfg={"actor": True}, strict=True, map_location="cpu")
+    policy = runner.get_inference_policy(device="cpu")
+    u = env.unwrapped
+    robot, twist = u.scene["robot"], u.command_manager.get_term("twist")
+    heading_task = hasattr(twist, "_target_heading_w")
+    can_turn = not heading_task or twist._heading_max > 0
+    hist = deque(maxlen=25)  # 0.5 s of (vx_b, wz, vx_w, vy_w)
+
+    draw_cmd = twist._debug_vis_impl
+    def draw(vis):  # task arrow (blue) + actual 0.5 s mean velocity (yellow)
+        draw_cmd(vis)
+        if hist:
+            vw = np.mean([h[2:] for h in hist], axis=0)
+            if np.linalg.norm(vw) > 0.02:
+                s = twist.cfg.viz.scale * 2.0
+                a = robot.data.root_link_pos_w[0].cpu().numpy() + [0, 0, twist.cfg.viz.z_offset * s + 0.01]
+                vis.add_arrow(a, a + np.array([vw[0], vw[1], 0]) * s, color=(1.0, 0.9, 0.0, 0.9), width=0.015)
+    twist._debug_vis_impl = draw
+
+    u.reset(seed=0)
+    yaw0 = yaw = yaw_of(robot.data.root_link_quat_w[0])
+    unwrapped_yaw, cam_yaw, resets, stats = 0.0, 0.0, 0, []
+    camera = u._offline_renderer._cam
+    ends = np.cumsum([s[0] for s in segs])
+    fps = round(1 / u.step_dt)
+    n = int(ends[-1] * fps)
+
+    def seg_at(k):
+        return segs[seg_idx(k)]
+
+    def seg_idx(k):
+        return min(int(np.searchsorted(ends, k / fps, side="right")), len(segs) - 1)
+
+    def set_cmd(k):
+        _, _, fwd, turn = seg_at(k)
+        twist.vel_command_b[:, 0], twist.vel_command_b[:, 1] = fwd, 0.0
+        if heading_task:
+            twist._target_heading_w[:] = yaw0 + math.radians(turn)
+        else:
+            twist.vel_command_b[:, 2] = turn
+
+    set_cmd(0)
+    obs = env.get_observations()
+    path = OUT / f"{step_id}.mp4"
+    legend = "blue arrow = asked" + (" heading" if heading_task and can_turn else "") + "   yellow arrow = actual velocity"
+    with imageio.get_writer(path, fps=fps, codec="libx264", pixelformat="yuv420p", macro_block_size=1, quality=None,
+                            output_params=["-crf", "27", "-preset", "slow", "-movflags", "+faststart"]) as w, \
+            torch.inference_mode():
+        for k in range(n):
+            set_cmd(k)
+            obs, _, dones, _ = env.step(policy(obs))
+            if dones.any():
+                resets += 1
+                print(f"  ! episode reset at {k / fps:.1f} s", flush=True)
+            y = yaw_of(robot.data.root_link_quat_w[0])
+            unwrapped_yaw += math.atan2(math.sin(y - yaw), math.cos(y - yaw))
+            yaw = y
+            cam_yaw += (unwrapped_yaw - cam_yaw) / 75  # camera follows the heading with a ~1.5 s lag
+            camera.azimuth = math.degrees(yaw0 + cam_yaw) + az
+            vb, vw = robot.data.root_link_lin_vel_b[0], robot.data.root_link_lin_vel_w[0]
+            hist.append((vb[0].item(), robot.data.root_link_ang_vel_b[0, 2].item(), vw[0].item(), vw[1].item()))
+            vx, wz = np.mean([h[0] for h in hist]), np.mean([h[1] for h in hist])
+            _, label, fwd, turn = seg_at(k)
+            lines = [f"{title}   t {k / fps:4.1f} s", f"now: {label}"]
+            if throttle:
+                lines.append(f"push throttle {fwd:.2f}   actual {vx:+.2f} m/s")
+            else:
+                lines.append(f"speed  asked {fwd:+.2f}   actual {vx:+.2f} m/s")
+            if heading_task:
+                tgt = f"{turn:+4.0f}°" if can_turn else " off"
+                lines.append(f"heading target {tgt}   actual {math.degrees(unwrapped_yaw):+4.0f}°")
+            else:
+                lines.append(f"turn   asked {turn:+.2f}   actual {wz:+.2f} rad/s")
+            stats.append((seg_idx(k), vx, wz, math.degrees(unwrapped_yaw)))
+            w.append_data(hud(u.render(), lines, None if throttle else fwd, vx, legend))
+    env.close()
+    print(f"{step_id}: {n / fps:.0f} s, {path.stat().st_size / 1e6:.1f} MB, resets {resets}")
+    for i, (_, label, *_) in enumerate(segs):  # per-segment summary (last 1.5 s of each)
+        rows = [s for s in stats if s[0] == i][-75:]
+        print(f"  {label:38s} vx {np.mean([r[1] for r in rows]):+.2f} m/s  wz {np.mean([r[2] for r in rows]):+.2f} rad/s"
+              f"  heading {rows[-1][3]:+.0f}°")
+    return path
+
+
+if __name__ == "__main__":
+    OUT.mkdir(parents=True, exist_ok=True)
+    for s in sys.argv[1:] or CLIPS:
+        render(s)
