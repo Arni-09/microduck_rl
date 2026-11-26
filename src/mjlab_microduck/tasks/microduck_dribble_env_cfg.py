@@ -430,3 +430,52 @@ MicroduckDribbleTurnGateSymRlCfg = dataclasses.replace(
     max_iterations=500,
     algorithm=dataclasses.replace(MicroduckDribbleRlCfg.algorithm, symmetry_cfg=DRIBBLE_SYMMETRY_CFG),
 )
+
+
+# ── Dribble with a free head on the GC2093 (2026-11-26) ──────────────────────
+# The camera the robots ship with is the GC2093 (beta/face board V1.0): upright, fx 695.6 px @1280×720
+# (Pollen, provisional) → 85.2° × 54.7°. scripts/camera_view.py: no fixed head pose keeps a ball in view
+# from 8 cm to 1 m, so the head target is dropped entirely: the policy aims the head itself.
+#   - head_pose_tracking / head_pose_bias removed (the head is 280 g, ~38% of the robot: freeing it also
+#     changes balance — watch the walk/turn rows).
+#   - ball_centered: in view × exp(-r²/0.6²), r = offset from the image centre in half-FOV units.
+#   - head joint velocity penalty: fast head moves blur the real image and shake the ball estimate.
+#   - Memory obs: last-seen ball held in the world frame (moves with the robot) + age since seen in the
+#     4th head slot (was always 0). Same 61D shape → warm start from turn-gate (dribble4) @1497 works.
+#   - FOV ±10% around the GC2093 nominal, camera mount pitch error ±3°.
+# Base: dribble4 (loose tracking + follow gate), turn range at its final ±0.6 from step 0.
+GC2093_FOV_V_DEG = (49.0, 60.0)   # nominal 54.7
+GC2093_FOV_H_DEG = (77.0, 94.0)   # nominal 85.2
+CAM_PITCH_ERR_DEG = 3.0
+BALL_AGE_MAX_S = 2.0
+W_BALL_CENTERED = 1.0
+BALL_CENTERED_STD = 0.6
+W_HEAD_VEL = -0.02                # per (rad/s)²: 0.5 rad/s tracking ≈ -0.005, 3 rad/s flick ≈ -0.18
+
+
+def make_microduck_dribble_head_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_dribble4_env_cfg(play=play)
+    if not play:
+        cfg.curriculum["turn_range"].params["velocity_stages"] = [{**TURN_STAGES_FAST[-1], "step": 0}]
+
+    # Free head: no pose objective at all.
+    for name in ("head_pose_tracking", "head_pose_bias"):
+        cfg.rewards.pop(name, None)
+    cfg.curriculum.pop("head_pose_bias_weight", None)
+
+    cfg.observations["actor"].terms["head_command"].func = microduck_mdp.dribble_ball_obs_memory
+    cfg.observations["actor"].terms["head_command"].params["max_age_s"] = BALL_AGE_MAX_S
+    cfg.events["reset_dribble_perception"].params = {
+        "vfov_deg": GC2093_FOV_V_DEG, "hfov_deg": GC2093_FOV_H_DEG, "cam_pitch_deg": CAM_PITCH_ERR_DEG,
+    }
+
+    cfg.rewards["ball_centered"] = RewardTermCfg(
+        func=microduck_mdp.dribble_ball_centered, weight=W_BALL_CENTERED, params={"std": BALL_CENTERED_STD},
+    )
+    cfg.rewards["head_joint_vel"] = RewardTermCfg(func=microduck_mdp.neck_joint_vel_l2, weight=W_HEAD_VEL)
+    return cfg
+
+
+MicroduckDribbleHeadRlCfg = dataclasses.replace(
+    MicroduckDribbleRlCfg, experiment_name="dribble_head", run_name="dribble_head", max_iterations=500,
+)

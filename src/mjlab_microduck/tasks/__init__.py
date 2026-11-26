@@ -63,6 +63,8 @@ from .microduck_dribble_env_cfg import (
     MicroduckDribbleTurnTightGateRlCfg,
     MicroduckDribbleTurnGateSymRlCfg,
     make_microduck_dribble_turngate_sym_env_cfg,
+    make_microduck_dribble_head_env_cfg,
+    MicroduckDribbleHeadRlCfg,
     MicroduckDribbleRlCfg,
 )
 from .microduck_sitstand_env_cfg import (
@@ -259,6 +261,15 @@ register_mjlab_task(
     env_cfg=make_microduck_dribble_turngate_sym_env_cfg(),
     play_env_cfg=make_microduck_dribble_turngate_sym_env_cfg(play=True),
     rl_cfg=MicroduckDribbleTurnGateSymRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Dribble with a free head on the GC2093 camera, ball memory with age (from turn-gate @1497).
+register_mjlab_task(
+    task_id="Mjlab-DribbleHead-Flat-MicroDuck",
+    env_cfg=make_microduck_dribble_head_env_cfg(),
+    play_env_cfg=make_microduck_dribble_head_env_cfg(play=True),
+    rl_cfg=MicroduckDribbleHeadRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

@@ -6255,22 +6255,21 @@ def _dribble_state(env: ManagerBasedRlEnv) -> dict:
         st = {
             "fov": torch.tensor([[math.radians(62.0), math.radians(37.0)]], device=env.device).repeat(env.num_envs, 1),
             "last_seen": torch.zeros(env.num_envs, 2, device=env.device),
+            "last_seen_w": torch.zeros(env.num_envs, 2, device=env.device),  # world XY (memory obs)
+            "age": torch.zeros(env.num_envs, device=env.device),             # s since last seen
+            "cam_pitch": torch.zeros(env.num_envs, device=env.device),       # mount error, rad
         }
         env._dribble_perception = st
     return st
 
 
-def dribble_ball_in_camera_view(
-    env: ManagerBasedRlEnv,
-    asset_name: str = "ball",
-    camera_site: str = "head_camera",
-    max_range: float = 1.5,
-) -> torch.Tensor:
-    """Bool (num_envs,): ball centre inside the head camera's view cone.
+def _dribble_ball_image_coords(env: ManagerBasedRlEnv, asset_name: str, camera_site: str):
+    """Ball centre in the head camera: (u, v, depth, dist). u/v = angle off the optical axis
+    over the half-FOV (|u|,|v| < 1 = inside the image), horizontal / vertical.
 
     Camera frame = the ``head_camera`` SITE (x = optical axis, y = image
-    horizontal, z = image vertical). NOT the MJCF <camera>, whose frame uses
-    MuJoCo's -z-forward convention. Self-occlusion by the feet is ignored.
+    horizontal, z = image vertical), tilted by the per-episode mount error.
+    NOT the MJCF <camera>, whose frame uses MuJoCo's -z-forward convention.
     """
     robot: Entity = env.scene["robot"]
     cache = env.__dict__.setdefault("_dribble_cam_site", {})
@@ -6281,14 +6280,35 @@ def dribble_ball_in_camera_view(
     rel = env.scene[asset_name].data.root_link_pos_w - robot.data.site_pos_w[:, sid]
     rot = matrix_from_quat(robot.data.site_quat_w[:, sid])
     c = torch.bmm(rot.transpose(1, 2), rel.unsqueeze(-1)).squeeze(-1)
-    fov = _dribble_state(env)["fov"]
-    fwd = c[:, 0].clamp(min=1e-6)
-    return (
-        (c[:, 0] > 0.02)
-        & (torch.atan2(c[:, 2].abs(), fwd) < fov[:, 0] / 2)
-        & (torch.atan2(c[:, 1].abs(), fwd) < fov[:, 1] / 2)
-        & (c.norm(dim=1) < max_range)
-    )
+    st = _dribble_state(env)
+    cp, sp = torch.cos(st["cam_pitch"]), torch.sin(st["cam_pitch"])
+    x, z = cp * c[:, 0] - sp * c[:, 2], sp * c[:, 0] + cp * c[:, 2]
+    fwd = x.clamp(min=1e-6)
+    u = torch.atan2(c[:, 1], fwd) / (st["fov"][:, 1] / 2)
+    v = torch.atan2(z, fwd) / (st["fov"][:, 0] / 2)
+    return u, v, x, c.norm(dim=1)
+
+
+def dribble_ball_in_camera_view(
+    env: ManagerBasedRlEnv,
+    asset_name: str = "ball",
+    camera_site: str = "head_camera",
+    max_range: float = 1.5,
+) -> torch.Tensor:
+    """Bool (num_envs,): ball centre inside the head camera's view cone.
+    Self-occlusion by the feet is ignored."""
+    u, v, depth, dist = _dribble_ball_image_coords(env, asset_name, camera_site)
+    return (depth > 0.02) & (u.abs() < 1) & (v.abs() < 1) & (dist < max_range)
+
+
+def dribble_ball_centered(
+    env: ManagerBasedRlEnv, asset_name: str = "ball", camera_site: str = "head_camera", std: float = 0.6,
+) -> torch.Tensor:
+    """In view × exp(-r²/std²), r = distance from the image centre in half-FOV units
+    (edge of the image = 1). std 0.6: centre 1.0, halfway 0.50, edge 0.06."""
+    u, v, _, _ = _dribble_ball_image_coords(env, asset_name, camera_site)
+    seen = dribble_ball_in_camera_view(env, asset_name, camera_site)
+    return seen.float() * torch.exp(-(u.square() + v.square()) / std**2)
 
 
 def reset_dribble_perception(
@@ -6297,6 +6317,7 @@ def reset_dribble_perception(
     vfov_deg: tuple = (58.0, 66.0),
     hfov_deg: tuple = (34.0, 40.0),
     asset_name: str = "ball",
+    cam_pitch_deg: float = 0.0,
 ):
     """Sample per-episode camera FOV; seed the ball memory with the true spawn
     position (deployment hands over from a policy/operator that has seen the
@@ -6319,6 +6340,9 @@ def reset_dribble_perception(
     dx, dy = b[:, 0] - r[:, 0], b[:, 1] - r[:, 1]
     st["last_seen"][env_ids, 0] = torch.cos(yaw) * dx + torch.sin(yaw) * dy
     st["last_seen"][env_ids, 1] = -torch.sin(yaw) * dx + torch.cos(yaw) * dy
+    st["last_seen_w"][env_ids] = b[:, :2]
+    st["age"][env_ids] = 0.0
+    st["cam_pitch"][env_ids] = torch.empty(n, device=env.device).uniform_(-1, 1) * math.radians(cam_pitch_deg)
 
 
 def dribble_ball_obs(
@@ -6346,6 +6370,42 @@ def dribble_ball_obs(
     out = torch.zeros(env.num_envs, 4, device=env.device)
     out[:, :2] = st["last_seen"]
     out[:, 2] = seen.float()
+    return torch.nan_to_num(out, nan=0.0)
+
+
+def dribble_ball_obs_memory(
+    env: ManagerBasedRlEnv,
+    asset_name: str = "ball",
+    noise_abs: float = 0.01,
+    noise_rel: float = 0.05,
+    dropout_prob: float = 0.1,
+    max_age_s: float = 2.0,
+    odom_noise: float = 0.002,
+    age_scale: float = 0.3,
+) -> torch.Tensor:
+    """ACTOR ball obs, 4D: [x, y, visible, age] (yaw frame, metres; age 0..age_scale).
+
+    Like dribble_ball_obs, but the last-seen ball is held in the WORLD frame, so it
+    stays put while the robot walks/turns (runtime: odometry + IMU). age = time since
+    last seen / max_age_s, clipped to 1, × age_scale (the slot was the walk's head_roll command:
+    frozen normalizer std 0.17, so 0.3 ≈ 1.7σ, not ~6σ). While unseen the memory random-walks by
+    odom_noise per step (~1.4 cm/√s at 50 Hz), standing in for odometry drift.
+    Call from ONE obs group only (it advances the memory).
+    """
+    st = _dribble_state(env)
+    robot_xy = env.scene["robot"].data.root_link_pos_w[:, :2]
+    true_w = env.scene[asset_name].data.root_link_pos_w[:, :2]
+    seen = dribble_ball_in_camera_view(env, asset_name)
+    seen &= torch.rand(env.num_envs, device=env.device) >= dropout_prob
+    sigma = noise_abs + noise_rel * (true_w - robot_xy).norm(dim=1, keepdim=True)
+    meas_w = true_w + torch.randn_like(true_w) * sigma
+    drift = st["last_seen_w"] + torch.randn_like(true_w) * odom_noise
+    st["last_seen_w"] = torch.where(seen.unsqueeze(1), meas_w, drift)
+    st["age"] = torch.where(seen, torch.zeros_like(st["age"]), st["age"] + env.step_dt)
+    out = torch.zeros(env.num_envs, 4, device=env.device)
+    out[:, :2] = _yaw_rotate_into_robot(env, st["last_seen_w"] - robot_xy)
+    out[:, 2] = seen.float()
+    out[:, 3] = (st["age"] / max_age_s).clamp(max=1.0) * age_scale
     return torch.nan_to_num(out, nan=0.0)
 
 
