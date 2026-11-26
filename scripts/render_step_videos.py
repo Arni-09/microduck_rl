@@ -7,12 +7,14 @@ tracking camera that slowly follows the robot's heading (3/4 front view).
 Both arrows are world-frame and start at the robot. Yellow = actual velocity (0.5 s average).
 Blue = asked velocity, rotated by the asked heading: start heading + integrated turn command
 (or the target heading on heading tasks), so an ignored turn makes blue swing away from yellow.
-Add a clip = add one CLIPS line. Segment = (seconds, label, forward, turn):
+Commands never jump: each step they slew toward the segment's values (RAMP rates), so speed and turn
+ease in and out. Add a clip = add one CLIPS line. Segment = (seconds, label, forward, turn):
   forward: m/s, or push throttle on THROTTLE_TASKS;
   turn:    rad/s (+ = left) on tasks without a heading target (walk, dribble),
            target heading in degrees from the start heading (+ = left) on heading tasks
            (Swizzle*), ignored where the task disables heading (Rollers, Stride2).
-Episodes time out at 20 s, so keep a clip's segments under 20 s.
+The 20 s training time-out is lifted for rendering (the policy sees no clock); episodic tasks
+(kick, get-up) keep their short episodes, which is what respawns the ball / fall.
 """
 import math
 import sys
@@ -35,20 +37,22 @@ OUT = ROOT.parent / "renders"  # then copied into folio src/private/microduck/vi
 W, H = 960, 540
 THROTTLE_TASKS = {"Mjlab-Velocity-Flat-MicroDuck-Rollers", "Mjlab-Velocity-Swizzle-MicroDuck"}
 BAR_MAX = 0.8  # m/s, right end of the speed bar
+RAMP = {"fwd": 0.15, "turn": 0.2, "heading": 15.0}  # slew per second: m/s (or throttle), rad/s, degrees
 
-DRIBBLE = [(3, "stand", 0, 0), (4, "forward 0.2", 0.2, 0), (4, "forward 0.3", 0.3, 0),
-           (4, "forward 0.2", 0.2, 0), (3, "stop", 0, 0)]
-DRIBBLE_TURN = [(2, "stand", 0, 0), (3, "forward 0.2", 0.2, 0), (3, "forward 0.2 + turn left 0.4", 0.2, 0.4),
-                (3, "forward 0.2 + turn right 0.4", 0.2, -0.4), (3, "forward 0.3", 0.3, 0)]
+DRIBBLE = [(2, "stand", 0, 0), (8, "forward 0.2", 0.2, 0), (10, "forward 0.3", 0.3, 0),
+           (7, "forward 0.2", 0.2, 0), (3, "stop", 0, 0)]
+DRIBBLE_TURN = [(2, "stand", 0, 0), (5, "forward 0.2", 0.2, 0), (18, "forward 0.2 + turn left 0.4", 0.2, 0.4),
+                (3, "forward 0.2", 0.2, 0), (2, "stop", 0, 0)]
 BALL_CAM = (1.0, 140.0)
-GLIDE = [(2, "stand", 0, 0), (5, "throttle 0.5, straight", 0.5, 0),
-         (5, "throttle 0.5, heading +45° (left)", 0.5, 45), (6, "throttle 0.5, heading -45° (right)", 0.5, -45)]
+GLIDE = [(2, "stand", 0, 0), (6, "throttle 0.5, straight", 0.5, 0), (7, "throttle 0.5, heading +45° (left)", 0.5, 45),
+         (7, "throttle 0.5, heading +90° (left)", 0.5, 90), (8, "throttle 0.5, heading +135° (left)", 0.5, 135)]
 
 # step id: (title, task, checkpoint under ckpts/, segments[, (camera distance m, azimuth deg from the robot's heading)])
+# Every clip is 30 s; turning clips turn one way only, so heading drift accumulates visibly.
 CLIPS = {
     "legs-1-walk": ("Legs 1 · Walk", "Mjlab-Velocity-Flat-MicroDuck", "walk-38250/model_38250.pt", [
-        (3, "stand", 0, 0), (3, "forward 0.2", 0.2, 0), (3, "forward 0.3 + turn left", 0.3, 0.5),
-        (3, "forward 0.3 + turn right", 0.3, -0.5), (4, "turn on the spot", 0, 0.8), (3, "stop", 0, 0)]),
+        (2, "stand", 0, 0), (4, "forward 0.2", 0.2, 0), (12, "forward 0.3 + turn left 0.5", 0.3, 0.5),
+        (4, "forward 0.3", 0.3, 0), (4, "turn left on the spot", 0, 0.8), (4, "stop", 0, 0)]),
     "legs-2-dribble": ("Legs 2 · Dribble", "Mjlab-Dribble-Flat-MicroDuck", "dribble-legs-seed1/model_9999.pt",
                        DRIBBLE, (1.0, 140.0)),
     "legs-3-dribble2": ("Legs 3 · Dribble v2", "Mjlab-Dribble2-Flat-MicroDuck", "dribble2-seed1/model_2999.pt", DRIBBLE_TURN, BALL_CAM),
@@ -60,23 +64,23 @@ CLIPS = {
     "legs-3g-turn-tightgate": ("Legs 3g · Tight gate", "Mjlab-DribbleTurnTightGate-Flat-MicroDuck",
                                "dribble-turn-tightgate-from-turngate1497-s1/model_499.pt", DRIBBLE_TURN, BALL_CAM),
     "legs-5-kick": ("Legs 5 · Kick-see (500 it)", "Mjlab-BallKickSee-Flat-MicroDuck", "kick-see-from-pollenkick2000-s1/model_499.pt",
-                    [(10, "kick (new ball every 5 s)", 0, 0)], (0.9, 140.0)),
+                    [(30, "kick (new ball every 5 s)", 0, 0)], (0.9, 140.0)),
     "legs-6-getup": ("Legs 6 · Get up (Pollen)", "Mjlab-StandUp-Flat-MicroDuck", "pollen-stand/model_9750.pt",
-                     [(12, "get up (new fall every 6 s)", 0, 0)], (1.0, 120.0)),
+                     [(30, "get up (new fall every 6 s)", 0, 0)], (1.0, 120.0)),
     "skates-1-stride": ("Skates 1 · Stride", "Mjlab-Velocity-Flat-MicroDuck-Rollers", "skate-seed1/model_9999.pt", [
-        (3, "stand", 0, 0), (7, "throttle 0.3", 0.3, 0), (8, "throttle 0.6", 0.6, 0)]),
+        (3, "stand", 0, 0), (12, "throttle 0.3", 0.3, 0), (15, "throttle 0.6", 0.6, 0)]),
     "skates-2-glide": ("Skates 2 · Glide", "Mjlab-Velocity-Swizzle-MicroDuck", "swizzle-seed1/model_5999.pt", GLIDE),
     "skates-3-glide-c2": ("Skates 3 · Glide (more training)", "Mjlab-Velocity-Swizzle-MicroDuck",
                           "swizzle-seed1-c2/model_11998.pt", GLIDE),
     "skates-4-speed": ("Skates 4 · Speed", "Mjlab-Velocity-SwizzleSpeed-MicroDuck", "swizzlespeed-seed1/model_1750.pt", [
-        (2, "stand", 0, 0), (3, "0.2 m/s", 0.2, 0), (3, "0.4 m/s", 0.4, 0), (3, "0.5 m/s", 0.5, 0),
-        (4, "0.5 m/s, heading +90° (left)", 0.5, 90), (4, "0.5 m/s, heading back to 0°", 0.5, 0)]),
+        (2, "stand", 0, 0), (4, "0.2 m/s", 0.2, 0), (4, "0.4 m/s", 0.4, 0), (5, "0.5 m/s", 0.5, 0),
+        (7, "0.5 m/s, heading +90° (left)", 0.5, 90), (8, "0.5 m/s, heading +180° (left)", 0.5, 180)]),
     "skates-5-stride2": ("Skates 5 · Stride 2", "Mjlab-Velocity-Stride2-MicroDuck", "stride2-seed1/model_5999.pt", [
-        (2, "stand", 0, 0), (5, "0.2 m/s", 0.2, 0), (5, "0.4 m/s", 0.4, 0), (6, "0.6 m/s", 0.6, 0)]),
+        (2, "stand", 0, 0), (8, "0.2 m/s", 0.2, 0), (10, "0.4 m/s", 0.4, 0), (10, "0.6 m/s", 0.6, 0)]),
     "skates-6-speed2": ("Skates 6 · Speed 2", "Mjlab-Velocity-SwizzleSpeed2-MicroDuck",
                         "swizzlespeed2-seed1/model_2499.pt", [
-        (2, "stand", 0, 0), (5, "0.1 m/s", 0.1, 0), (4, "0.3 m/s", 0.3, 0),
-        (3, "0.3 m/s, heading +30° (left)", 0.3, 30), (5, "0.6 m/s, heading +30°", 0.6, 30)]),
+        (2, "stand", 0, 0), (5, "0.1 m/s", 0.1, 0), (6, "0.3 m/s", 0.3, 0), (6, "0.3 m/s, heading +30° (left)", 0.3, 30),
+        (6, "0.6 m/s, heading +60° (left)", 0.6, 60), (5, "0.6 m/s, heading +90° (left)", 0.6, 90)]),
 }
 
 
@@ -133,6 +137,8 @@ def render(step_id: str) -> Path:
         cfg.commands["head_pose"].ranges = ((0.0, 0.0),) * 4
     tw.debug_vis, tw.viz.scale, tw.viz.z_offset = True, 0.5, 0.15  # arrows 15 cm above the trunk, just over the head
     cfg.viewer.width, cfg.viewer.height = W, H
+    if cfg.episode_length_s >= 20:  # lift the training time-out; short episodic tasks keep theirs
+        cfg.episode_length_s = sum(s[0] for s in segs) + 10
     cfg.viewer.distance, cfg.viewer.elevation = dist, -25.0
 
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu", render_mode="rgb_array"))
@@ -173,8 +179,13 @@ def render(step_id: str) -> Path:
     def seg_idx(k):
         return min(int(np.searchsorted(ends, k / fps, side="right")), len(segs) - 1)
 
+    cmd = [0.0, 0.0]  # slewed (forward, turn) actually sent
+
     def set_cmd(k):
-        _, _, fwd, turn = seg_at(k)
+        _, _, fwd_t, turn_t = seg_at(k)
+        for i, (tgt, rate) in enumerate(((fwd_t, RAMP["fwd"]), (turn_t, RAMP["heading" if heading_task else "turn"]))):
+            cmd[i] += float(np.clip(tgt - cmd[i], -rate * u.step_dt, rate * u.step_dt))
+        fwd, turn = cmd
         twist.vel_command_b[:, 0], twist.vel_command_b[:, 1] = fwd, 0.0
         if heading_task:
             twist._target_heading_w[:] = yaw0 + math.radians(turn)
@@ -190,13 +201,13 @@ def render(step_id: str) -> Path:
             torch.inference_mode():
         for k in range(n):
             set_cmd(k)
-            _, label, fwd, turn = seg_at(k)
+            label, (fwd, turn) = seg_at(k)[1], cmd
             if heading_task:
                 des_yaw = math.radians(turn) if can_turn else 0.0
             else:
                 des_yaw += turn * u.step_dt  # never reset at segment boundaries, so drift accumulates
             hd = yaw0 + des_yaw
-            spd = fwd if abs(fwd) > 0.02 else (0.1 if turn else 0.0)  # turning on the spot: short arrow along heading
+            spd = fwd if abs(fwd) > 0.02 else (0.1 if abs(turn) > 1e-3 else 0.0)  # turning on the spot: short arrow along heading
             asked["vw"] = spd * np.array([math.cos(hd), math.sin(hd)])
             obs, _, dones, _ = env.step(policy(obs))
             if dones.any():
