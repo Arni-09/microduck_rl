@@ -4,7 +4,9 @@
 
 Writes OUT/<step-id>.mp4 (H.264, yuv420p, faststart, 960x540, 50 fps). One robot, no shoves,
 tracking camera that slowly follows the robot's heading (3/4 front view).
-Blue arrow = asked, yellow arrow = actual velocity (0.5 s average).
+Both arrows are world-frame and start at the robot. Yellow = actual velocity (0.5 s average).
+Blue = asked velocity, rotated by the asked heading: start heading + integrated turn command
+(or the target heading on heading tasks), so an ignored turn makes blue swing away from yellow.
 Add a clip = add one CLIPS line. Segment = (seconds, label, forward, turn):
   forward: m/s, or push throttle on THROTTLE_TASKS;
   turn:    rad/s (+ = left) on tasks without a heading target (walk, dribble),
@@ -143,20 +145,23 @@ def render(step_id: str) -> Path:
     can_turn = not heading_task or twist._heading_max > 0
     hist = deque(maxlen=25)  # 0.5 s of (vx_b, wz, vx_w, vy_w)
 
-    draw_cmd = twist._debug_vis_impl
-    def draw(vis):  # task arrow (blue) + actual 0.5 s mean velocity (yellow)
-        draw_cmd(vis)
+    asked = {"vw": np.zeros(2)}  # asked world velocity, set each step below
+
+    def draw(vis):  # replaces mjlab's command arrows: asked (blue) + actual 0.5 s mean velocity (yellow), world frame
+        s = twist.cfg.viz.scale * 2.0
+        a = robot.data.root_link_pos_w[0].cpu().numpy() + [0, 0, twist.cfg.viz.z_offset * s + 0.01]
+        if np.linalg.norm(asked["vw"]) > 1e-3:
+            vis.add_arrow(a, a + np.array([*asked["vw"], 0]) * s, color=(0.1, 0.4, 1.0, 0.9), width=0.015)
         if hist:
             vw = np.mean([h[2:] for h in hist], axis=0)
             if np.linalg.norm(vw) > 0.02:
-                s = twist.cfg.viz.scale * 2.0
-                a = robot.data.root_link_pos_w[0].cpu().numpy() + [0, 0, twist.cfg.viz.z_offset * s + 0.01]
-                vis.add_arrow(a, a + np.array([vw[0], vw[1], 0]) * s, color=(1.0, 0.9, 0.0, 0.9), width=0.015)
+                b = a + [0, 0, 0.005]
+                vis.add_arrow(b, b + np.array([vw[0], vw[1], 0]) * s, color=(1.0, 0.9, 0.0, 0.9), width=0.015)
     twist._debug_vis_impl = draw
 
     u.reset(seed=0)
     yaw0 = yaw = yaw_of(robot.data.root_link_quat_w[0])
-    unwrapped_yaw, cam_yaw, resets, stats = 0.0, 0.0, 0, []
+    unwrapped_yaw, cam_yaw, des_yaw, resets, stats = 0.0, 0.0, 0.0, 0, []  # yaws relative to clip start
     camera = u._offline_renderer._cam
     ends = np.cumsum([s[0] for s in segs])
     fps = round(1 / u.step_dt)
@@ -179,12 +184,20 @@ def render(step_id: str) -> Path:
     set_cmd(0)
     obs = env.get_observations()
     path = OUT / f"{step_id}.mp4"
-    legend = "blue arrow = asked" + (" heading" if heading_task and can_turn else "") + "   yellow arrow = actual velocity"
+    legend = "blue = asked direction & speed, yellow = actual direction & speed"
     with imageio.get_writer(path, fps=fps, codec="libx264", pixelformat="yuv420p", macro_block_size=1, quality=None,
                             output_params=["-crf", "27", "-preset", "slow", "-movflags", "+faststart"]) as w, \
             torch.inference_mode():
         for k in range(n):
             set_cmd(k)
+            _, label, fwd, turn = seg_at(k)
+            if heading_task:
+                des_yaw = math.radians(turn) if can_turn else 0.0
+            else:
+                des_yaw += turn * u.step_dt  # never reset at segment boundaries, so drift accumulates
+            hd = yaw0 + des_yaw
+            spd = fwd if abs(fwd) > 0.02 else (0.1 if turn else 0.0)  # turning on the spot: short arrow along heading
+            asked["vw"] = spd * np.array([math.cos(hd), math.sin(hd)])
             obs, _, dones, _ = env.step(policy(obs))
             if dones.any():
                 resets += 1
@@ -197,25 +210,22 @@ def render(step_id: str) -> Path:
             vb, vw = robot.data.root_link_lin_vel_b[0], robot.data.root_link_lin_vel_w[0]
             hist.append((vb[0].item(), robot.data.root_link_ang_vel_b[0, 2].item(), vw[0].item(), vw[1].item()))
             vx, wz = np.mean([h[0] for h in hist]), np.mean([h[1] for h in hist])
-            _, label, fwd, turn = seg_at(k)
             lines = [f"{title}   t {k / fps:4.1f} s", f"now: {label}"]
             if throttle:
                 lines.append(f"push throttle {fwd:.2f}   actual {vx:+.2f} m/s")
             else:
                 lines.append(f"speed  asked {fwd:+.2f}   actual {vx:+.2f} m/s")
-            if heading_task:
-                tgt = f"{turn:+4.0f}°" if can_turn else " off"
-                lines.append(f"heading target {tgt}   actual {math.degrees(unwrapped_yaw):+4.0f}°")
-            else:
+            if not heading_task:
                 lines.append(f"turn   asked {turn:+.2f}   actual {wz:+.2f} rad/s")
-            stats.append((seg_idx(k), vx, wz, math.degrees(unwrapped_yaw)))
+            lines.append(f"heading asked {math.degrees(des_yaw):+4.0f}°   actual {math.degrees(unwrapped_yaw):+4.0f}°")
+            stats.append((seg_idx(k), vx, wz, math.degrees(unwrapped_yaw), math.degrees(des_yaw)))
             w.append_data(hud(u.render(), lines, None if throttle else fwd, vx, legend))
     env.close()
     print(f"{step_id}: {n / fps:.0f} s, {path.stat().st_size / 1e6:.1f} MB, resets {resets}")
     for i, (_, label, *_) in enumerate(segs):  # per-segment summary (last 1.5 s of each)
         rows = [s for s in stats if s[0] == i][-75:]
         print(f"  {label:38s} vx {np.mean([r[1] for r in rows]):+.2f} m/s  wz {np.mean([r[2] for r in rows]):+.2f} rad/s"
-              f"  heading {rows[-1][3]:+.0f}°")
+              f"  heading {rows[-1][3]:+.0f}° (asked {rows[-1][4]:+.0f}°, error {rows[-1][3] - rows[-1][4]:+.0f}°)")
     return path
 
 
