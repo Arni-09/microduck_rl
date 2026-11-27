@@ -63,6 +63,8 @@ CLIPS = {
     "legs-3f-dribble7": ("Legs 3f · Dribble v7", "Mjlab-Dribble7-Flat-MicroDuck", "dribble7-seed1/model_499.pt", DRIBBLE_TURN, BALL_CAM),
     "legs-3g-turn-tightgate": ("Legs 3g · Tight gate", "Mjlab-DribbleTurnTightGate-Flat-MicroDuck",
                                "dribble-turn-tightgate-from-turngate1497-s1/model_499.pt", DRIBBLE_TURN, BALL_CAM),
+    "legs-3h-dribble-head": ("Legs 3h · Free head", "Mjlab-DribbleHead-Flat-MicroDuck",
+                             "dribble-head-from-turngate1497-s1-c2/model_750.pt", DRIBBLE_TURN, BALL_CAM),
     "legs-5-kick": ("Legs 5 · Kick-see (500 it)", "Mjlab-BallKickSee-Flat-MicroDuck", "kick-see-from-pollenkick2000-s1/model_499.pt",
                     [(30, "kick (new ball every 5 s)", 0, 0)], (0.9, 140.0)),
     "legs-6-getup": ("Legs 6 · Get up (Pollen)", "Mjlab-StandUp-Flat-MicroDuck", "pollen-stand/model_9750.pt",
