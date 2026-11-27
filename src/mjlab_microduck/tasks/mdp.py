@@ -6409,6 +6409,16 @@ def dribble_ball_obs_memory(
     return torch.nan_to_num(out, nan=0.0)
 
 
+def dribble_ball_obs_truth(env: ManagerBasedRlEnv, asset_name: str = "ball") -> torch.Tensor:
+    """ACTOR ball obs, 4D: true [x, y, 1, 0] in the yaw frame. No camera, noise, dropout or memory:
+    a diagnostic that tells perception limits apart from control limits (same layout as dribble_ball_obs,
+    visible pinned to 1)."""
+    out = torch.zeros(env.num_envs, 4, device=env.device)
+    out[:, :2] = dribble_ball_pos_yaw(env, asset_name)
+    out[:, 2] = 1.0
+    return torch.nan_to_num(out, nan=0.0)
+
+
 def dribble_ball_obs_privileged_pos(env: ManagerBasedRlEnv, asset_name: str = "ball") -> torch.Tensor:
     """CRITIC ball obs, 4D (actor-slot layout): true [x, y, in_view, 0], yaw frame."""
     out = torch.zeros(env.num_envs, 4, device=env.device)

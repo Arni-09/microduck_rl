@@ -64,6 +64,8 @@ from .microduck_dribble_env_cfg import (
     MicroduckDribbleTurnGateSymRlCfg,
     make_microduck_dribble_turngate_sym_env_cfg,
     make_microduck_dribble_head_env_cfg,
+    make_microduck_dribble_truth_env_cfg,
+    MicroduckDribbleTruthRlCfg,
     MicroduckDribbleHeadRlCfg,
     MicroduckDribbleRlCfg,
 )
@@ -270,6 +272,15 @@ register_mjlab_task(
     env_cfg=make_microduck_dribble_head_env_cfg(),
     play_env_cfg=make_microduck_dribble_head_env_cfg(play=True),
     rl_cfg=MicroduckDribbleHeadRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Dribble with the true ball position as input (perception vs control diagnostic, from turn-gate @1497).
+register_mjlab_task(
+    task_id="Mjlab-DribbleTruth-Flat-MicroDuck",
+    env_cfg=make_microduck_dribble_truth_env_cfg(),
+    play_env_cfg=make_microduck_dribble_truth_env_cfg(play=True),
+    rl_cfg=MicroduckDribbleTruthRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

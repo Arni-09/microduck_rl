@@ -479,3 +479,22 @@ def make_microduck_dribble_head_env_cfg(play: bool = False) -> ManagerBasedRlEnv
 MicroduckDribbleHeadRlCfg = dataclasses.replace(
     MicroduckDribbleRlCfg, experiment_name="dribble_head", run_name="dribble_head", max_iterations=500,
 )
+
+
+# ── Dribble with ground-truth ball (2026-11-27): is turning limited by perception or by control? ─────
+# Six dribble setups plateau at ~0.15 rad/s turning, all seeing the ball through a camera model (noise,
+# dropout, 40–100 ms lag, stale when out of view). A/B against dribble4's own run (walk 38250 → turn-gate):
+# same start, rewards, gate, head target and turn schedule; ONE change: the actor gets the true ball position
+# every step, and the camera-only ball_visible reward goes. Not a warm start from turn-gate: free head showed
+# a dribbler's turning habit survives a changed setup. Compare at the same iteration (dribble4 @998 / @1497).
+# Turns better → perception was the limit; same ~0.15 → the limit is control/reward, not seeing.
+def make_microduck_dribble_truth_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_dribble4_env_cfg(play=play)
+    cfg.observations["actor"].terms["head_command"] = ObservationTermCfg(func=microduck_mdp.dribble_ball_obs_truth)
+    cfg.rewards.pop("ball_visible")
+    return cfg
+
+
+MicroduckDribbleTruthRlCfg = dataclasses.replace(
+    MicroduckDribbleRlCfg, experiment_name="dribble_truth", run_name="dribble_truth", max_iterations=500,
+)

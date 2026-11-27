@@ -34,6 +34,7 @@ SKILLS = {
     ]),
 }
 SKILLS["dribble2"] = ("Mjlab-Dribble2-Flat-MicroDuck", SKILLS["dribble"][1])  # same exam, v2 rewards
+SKILLS["dribble_truth"] = ("Mjlab-DribbleTruth-Flat-MicroDuck", SKILLS["dribble"][1])  # true ball position as input
 SKILLS["dribble_head"] = ("Mjlab-DribbleHead-Flat-MicroDuck", SKILLS["dribble"][1])  # GC2093, free head, memory
 REPS = int(os.environ.get("EXAM_REPS", 8))  # robots per row (16+ when comparing checkpoints)
 SEED = int(os.environ.get("EXAM_SEED", 0))  # rerun with another seed to see the exam's own noise
