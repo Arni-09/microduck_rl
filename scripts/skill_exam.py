@@ -34,6 +34,7 @@ SKILLS = {
     ]),
 }
 SKILLS["dribble2"] = ("Mjlab-Dribble2-Flat-MicroDuck", SKILLS["dribble"][1])  # same exam, v2 rewards
+SKILLS["dribble_head"] = ("Mjlab-DribbleHead-Flat-MicroDuck", SKILLS["dribble"][1])  # GC2093, free head, memory
 REPS, SETTLE, STEPS = 8, 100, 950  # robots per row; 2 s start ignored; 19 s (episode = 20 s)
 # Constraint rows per robot. Training cfgs allocate 1500 for rough terrain; flat exams peak at ~56
 # (measured on dribble2) and the solver pays for every allocated row. Exact unless it overflows,
@@ -88,7 +89,10 @@ def run(ckpts, skill, a, b):
     alive = torch.ones(N, dtype=torch.bool)
     fell, lost = torch.zeros(N, dtype=torch.bool), torch.zeros(N, dtype=torch.bool)
     vx_sum, wz_sum, n = torch.zeros(N), torch.zeros(N), torch.zeros(N)
-    ball_d = torch.zeros(N)
+    ball_d, vis_sum = torch.zeros(N), torch.zeros(N)
+    head_ids = robot.find_joints(("neck_pitch", "head_pitch", "head_yaw"), preserve_order=True)[0]
+    head0 = robot.data.default_joint_pos[:, head_ids]
+    head_sum, head_sq, head_v2 = torch.zeros(N, 3), torch.zeros(N, 3), torch.zeros(N)
     nefc = wp.to_torch(u.sim.wp_data.nefc)  # live view of constraint rows per robot
     peak = torch.zeros((), dtype=nefc.dtype)
     u.reset(seed=0)
@@ -110,18 +114,27 @@ def run(ckpts, skill, a, b):
                 n += m
                 if has_ball:
                     ball_d += m * mdp.dribble_ball_pos_yaw(u).norm(dim=1)
+                    vis_sum += m * mdp.dribble_ball_in_camera_view(u).float()
+                h = robot.data.joint_pos[:, head_ids] - head0
+                head_sum += m[:, None] * h
+                head_sq += m[:, None] * h.square()
+                head_v2 += m * robot.data.joint_vel[:, head_ids].square().sum(1)
 
     if peak >= NJMAX:
         raise RuntimeError(f"constraint rows hit NJMAX={NJMAX} (physics truncated): raise NJMAX")
     n = n.clamp(min=1)
-    vx, wz, bd = vx_sum / n, wz_sum / n, ball_d / n
+    vx, wz, bd, vis = vx_sum / n, wz_sum / n, ball_d / n, vis_sum / n
+    hm = head_sum / n[:, None]
+    hs = (head_sq / n[:, None] - hm.square()).clamp(min=0).sqrt()
+    hv = (head_v2 / n).sqrt()
     out = []
     for k in range(len(ckpts)):
         res = []
         for i in range(len(rows)):
             s = slice(k * per + i * REPS, k * per + (i + 1) * REPS)
             res.append((vx[s].mean().item(), wz[s].mean().item(), fell[s].float().mean().item(),
-                        1 - lost[s].float().mean().item() if has_ball else None, bd[s].mean().item()))
+                        1 - lost[s].float().mean().item() if has_ball else None, bd[s].mean().item(),
+                        vis[s].mean().item(), hm[s].mean(0).tolist(), hs[s].mean(0).tolist(), hv[s].mean().item()))
         out.append(res)
     return out
 
@@ -130,14 +143,16 @@ def report(ckpt, skill, res):
     rows, has_ball = SKILLS[skill][1], res[0][3] is not None
     print(f"\n{skill} exam  {ckpt}  ({REPS} robots per row, {STEPS / 50:.0f} s, no pushes)")
     print(f"{'asked fwd/turn':>16} {'went fwd/turn':>16} {'falls':>6}"
-          + (f" {'ball kept':>9} {'ball dist':>9}" if has_ball else "") + "  result")
+          + (f" {'ball kept':>9} {'ball dist':>9} {'in view':>7}" if has_ball else "")
+          + f"  {'head Δ neck/pitch/yaw (±sd)':>30} {'head rms':>8}  result")
     ok_all = True
-    for (cx, cz), (mx, mz, f, kept, dist) in zip(rows, res):
+    for (cx, cz), (mx, mz, f, kept, dist, vis, hm, hs, hv) in zip(rows, res):
         ok = abs(mx - cx) <= SPEED_TOL and abs(mz - cz) <= TURN_TOL and f <= MAX_FALLS and (not has_ball or kept >= MIN_BALL_KEPT)
         ok_all &= ok
         line = f"{cx:+7.2f} / {cz:+5.2f}  {mx:+7.2f} / {mz:+5.2f}  {f:6.0%}"
         if has_ball:
-            line += f" {kept:9.0%} {dist:8.2f}m"
+            line += f" {kept:9.0%} {dist:8.2f}m {vis:7.0%}"
+        line += "  " + " ".join(f"{a:+.2f}±{b:.2f}" for a, b in zip(hm, hs)) + f" {hv:6.2f}r/s"
         print(line + ("  pass" if ok else "  FAIL"))
     print(f"marks: speed ±{SPEED_TOL} m/s, turn ±{TURN_TOL} rad/s, falls ≤{MAX_FALLS:.0%}"
           + (f", ball kept ≥{MIN_BALL_KEPT:.0%}" if has_ball else ""))
