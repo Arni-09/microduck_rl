@@ -111,15 +111,16 @@ def detect_ball(img, d, c, root):
 class Cam:
     """Offscreen GC2093 renderer on a private copy of the env model (camera re-aimed, ball orange)."""
 
-    def __init__(self, env_model):
+    def __init__(self, env_model, scale=1.0, seg=True):
         self.m = copy.deepcopy(env_model)
         self.m.geom_rgba[self.m.geom("ball/ball_geom").id] = BALL_RGBA
         self.c = setup_camera(self.m, CAM)
         self.d = mujoco.MjData(self.m)
-        w, h, _ = CAMS[CAM]
+        w, h = (round(v * scale) for v in CAMS[CAM][:2])
         self.r = mujoco.Renderer(self.m, h, w)
-        self.seg = mujoco.Renderer(self.m, h, w)
-        self.seg.enable_segmentation_rendering()
+        self.seg = mujoco.Renderer(self.m, h, w) if seg else None
+        if seg:
+            self.seg.enable_segmentation_rendering()
         self.root = self.m.jnt_bodyid[0]
         self.ball_body = self.m.body("ball/ball").id
         self.ball_geom = self.m.geom("ball/ball_geom").id
@@ -132,6 +133,8 @@ class Cam:
     def render(self):
         self.r.update_scene(self.d, camera=self.c)
         img = self.r.render()
+        if self.seg is None:
+            return img, None
         self.seg.update_scene(self.d, camera=self.c)
         s = self.seg.render()
         vis_px = int(np.sum((s[..., 0] == self.ball_geom) & (s[..., 1] == int(mujoco.mjtObj.mjOBJ_GEOM))))
@@ -173,8 +176,11 @@ def dribble_env():
     import mjlab_microduck.tasks  # noqa: F401
     cfg = load_env_cfg("Mjlab-Dribble-Flat-MicroDuck", play=True)
     cfg.scene.num_envs = 1
+    cfg.episode_length_s = 1e6  # the 20 s episode timed out on moving's last step: reset → travel read ~0.4-0.7 m
     cfg.events.pop("push_robot", None)
-    cfg.commands["twist"].resampling_time_range = (1e9, 1e9)
+    tw = cfg.commands["twist"]  # as skill_exam: a standing-env draw zeroes the twist inside env.step
+    tw.resampling_time_range, tw.rel_standing_envs = (1e9, 1e9), 0.0
+    cfg.curriculum.pop("standing_envs", None)
     return RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu"))
 
 
