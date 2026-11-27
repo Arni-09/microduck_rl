@@ -6,6 +6,7 @@
   UP / DOWN     throttle ±0.1   (0 = coast, + = push, - = brake / go backwards)
   LEFT / RIGHT  turn the target heading 45° (blue arrow = where it should go);
                 on tasks without a heading (walk, dribble): turn rate ±0.2 rad/s per press
+  Episodes don't time out here; a fall or a lost ball (> 0.5 m) still resets.
   Enter = reset, Space = pause (viewer defaults; RIGHT also steps one extra frame, harmless)
 
 No random commands, no shoves, head looks straight ahead. Starts at throttle 0.
@@ -29,6 +30,7 @@ TASK = sys.argv[2]
 cfg = load_env_cfg(TASK, play=True)
 cfg.scene.num_envs = 1
 cfg.events.pop("push_robot", None)
+cfg.terminations.pop("time_out", None)  # drive as long as you like (falls / ball lost still reset)
 cfg.commands["twist"].resampling_time_range = (1e9, 1e9)  # never pick a random command
 cfg.commands["twist"].rel_standing_envs = 0.0  # else 10% of resets pin the speed at 0
 cfg.curriculum.pop("speed_range", None)  # restarts at stage 0 on load -> range shrank to 0-0.3
@@ -58,7 +60,10 @@ def on_key(key: int) -> None:  # viewer thread: only touch `want`
         want["turn"] -= 1
     else:
         return
-    print(f"throttle {want['throttle']:+.1f}   heading {want['turn'] * 45:+d}°", flush=True)
+    if hasattr(twist, "_target_heading_w"):
+        print(f"throttle {want['throttle']:+.1f}   heading {want['turn'] * 45:+d}° (world)", flush=True)
+    else:
+        print(f"throttle {want['throttle']:+.1f}   turn rate {min(whi, max(wlo, want['turn'] * 0.2)):+.1f} rad/s", flush=True)
 
 
 def drive(obs):  # main thread: write the command, then act (one step of lag, 20 ms)
