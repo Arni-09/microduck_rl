@@ -35,7 +35,9 @@ SKILLS = {
 }
 SKILLS["dribble2"] = ("Mjlab-Dribble2-Flat-MicroDuck", SKILLS["dribble"][1])  # same exam, v2 rewards
 SKILLS["dribble_head"] = ("Mjlab-DribbleHead-Flat-MicroDuck", SKILLS["dribble"][1])  # GC2093, free head, memory
-REPS, SETTLE, STEPS = 8, 100, 950  # robots per row; 2 s start ignored; 19 s (episode = 20 s)
+REPS = int(os.environ.get("EXAM_REPS", 8))  # robots per row (16+ when comparing checkpoints)
+SEED = int(os.environ.get("EXAM_SEED", 0))  # rerun with another seed to see the exam's own noise
+SETTLE, STEPS = 100, 950  # 2 s start ignored; 19 s (episode = 20 s)
 # Constraint rows per robot. Training cfgs allocate 1500 for rough terrain; flat exams peak at ~56
 # (measured on dribble2) and the solver pays for every allocated row. Exact unless it overflows,
 # which run() checks.
@@ -95,7 +97,7 @@ def run(ckpts, skill, a, b):
     head_sum, head_sq, head_v2 = torch.zeros(N, 3), torch.zeros(N, 3), torch.zeros(N)
     nefc = wp.to_torch(u.sim.wp_data.nefc)  # live view of constraint rows per robot
     peak = torch.zeros((), dtype=nefc.dtype)
-    u.reset(seed=0)
+    u.reset(seed=SEED)
     set_cmd()
     obs = env.get_observations()
     with torch.inference_mode():
@@ -134,26 +136,28 @@ def run(ckpts, skill, a, b):
             s = slice(k * per + i * REPS, k * per + (i + 1) * REPS)
             res.append((vx[s].mean().item(), wz[s].mean().item(), fell[s].float().mean().item(),
                         1 - lost[s].float().mean().item() if has_ball else None, bd[s].mean().item(),
-                        vis[s].mean().item(), hm[s].mean(0).tolist(), hs[s].mean(0).tolist(), hv[s].mean().item()))
+                        vis[s].mean().item(), hm[s].mean(0).tolist(), hs[s].mean(0).tolist(), hv[s].mean().item(),
+                        2 * wz[s].std().item() / REPS ** 0.5))
         out.append(res)
     return out
 
 
 def report(ckpt, skill, res):
     rows, has_ball = SKILLS[skill][1], res[0][3] is not None
-    print(f"\n{skill} exam  {ckpt}  ({REPS} robots per row, {STEPS / 50:.0f} s, no pushes)")
-    print(f"{'asked fwd/turn':>16} {'went fwd/turn':>16} {'falls':>6}"
+    print(f"\n{skill} exam  {ckpt}  ({REPS} robots per row, seed {SEED}, {STEPS / 50:.0f} s, no pushes)")
+    print(f"{'asked fwd/turn':>16} {'went fwd/turn':>21} {'falls':>6}"
           + (f" {'ball kept':>9} {'ball dist':>9} {'in view':>7}" if has_ball else "")
           + f"  {'head Δ neck/pitch/yaw (±sd)':>30} {'head rms':>8}  result")
     ok_all = True
-    for (cx, cz), (mx, mz, f, kept, dist, vis, hm, hs, hv) in zip(rows, res):
+    for (cx, cz), (mx, mz, f, kept, dist, vis, hm, hs, hv, mz_ci) in zip(rows, res):
         ok = abs(mx - cx) <= SPEED_TOL and abs(mz - cz) <= TURN_TOL and f <= MAX_FALLS and (not has_ball or kept >= MIN_BALL_KEPT)
         ok_all &= ok
-        line = f"{cx:+7.2f} / {cz:+5.2f}  {mx:+7.2f} / {mz:+5.2f}  {f:6.0%}"
+        line = f"{cx:+7.2f} / {cz:+5.2f}  {mx:+7.2f} / {mz:+5.2f}±{mz_ci:.2f}  {f:6.0%}"
         if has_ball:
             line += f" {kept:9.0%} {dist:8.2f}m {vis:7.0%}"
         line += "  " + " ".join(f"{a:+.2f}±{b:.2f}" for a, b in zip(hm, hs)) + f" {hv:6.2f}r/s"
         print(line + ("  pass" if ok else "  FAIL"))
+    print("turn ±x = 2 SE across the row's robots: a change between checkpoints smaller than that is noise")
     print(f"marks: speed ±{SPEED_TOL} m/s, turn ±{TURN_TOL} rad/s, falls ≤{MAX_FALLS:.0%}"
           + (f", ball kept ≥{MIN_BALL_KEPT:.0%}" if has_ball else ""))
     print(f"SKILL {'PASSED' if ok_all else 'FAILED'}")
