@@ -4,7 +4,7 @@
   (get one first: uv run scripts/ckpt.py <run> [N])
 
   UP / DOWN     throttle ±0.1   (0 = coast, + = push, - = brake / go backwards)
-  LEFT / RIGHT  turn the target heading 45° (blue arrow = where it should go);
+  LEFT / RIGHT  turn the target heading 15° per press (blue arrow = where it should go);
                 on tasks without a heading (walk, dribble): turn rate ±0.2 rad/s per press
   Episodes don't time out here; a fall or a lost ball (> 0.5 m) still resets.
   Enter = reset, Space = pause (viewer defaults; RIGHT also steps one extra frame, harmless)
@@ -49,6 +49,9 @@ twist = env.unwrapped.command_manager.get_term("twist")
 want = {"throttle": 0.0, "turn": 0}
 
 
+HEADING_STEP_DEG = 15
+
+
 def on_key(key: int) -> None:  # viewer thread: only touch `want`
     if key == KEY_UP:
         want["throttle"] = round(min(hi, want["throttle"] + 0.1), 2)
@@ -61,7 +64,7 @@ def on_key(key: int) -> None:  # viewer thread: only touch `want`
     else:
         return
     if hasattr(twist, "_target_heading_w"):
-        print(f"throttle {want['throttle']:+.1f}   heading {want['turn'] * 45:+d}° (world)", flush=True)
+        print(f"throttle {want['throttle']:+.1f}   heading {want['turn'] * HEADING_STEP_DEG:+d}° (world)", flush=True)
     else:
         print(f"throttle {want['throttle']:+.1f}   turn rate {min(whi, max(wlo, want['turn'] * 0.2)):+.1f} rad/s", flush=True)
 
@@ -73,7 +76,7 @@ def drive(obs):  # main thread: write the command, then act (one step of lag, 20
         twist._speed[:] = max(0.0, want["throttle"])
         twist.is_standing_env[:] = False
     if hasattr(twist, "_target_heading_w"):
-        twist._target_heading_w[:] = want["turn"] * math.pi / 4
+        twist._target_heading_w[:] = math.radians(want["turn"] * HEADING_STEP_DEG)
     else:  # no heading target (walk, dribble): each LEFT/RIGHT press = 0.2 rad/s of turning
         twist.vel_command_b[:, 2] = min(whi, max(wlo, want["turn"] * 0.2))
     return policy(obs)
