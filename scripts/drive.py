@@ -69,6 +69,9 @@ def on_key(key: int) -> None:  # viewer thread: only touch `want`
 def drive(obs):  # main thread: write the command, then act (one step of lag, 20 ms)
     twist.vel_command_b[:, 0] = want["throttle"]
     twist.vel_command_b[:, 1] = 0.0  # no sideways drift
+    if hasattr(twist, "_speed"):  # DribbleDir: throttle = ball speed, heading = where the ball should go
+        twist._speed[:] = max(0.0, want["throttle"])
+        twist.is_standing_env[:] = False
     if hasattr(twist, "_target_heading_w"):
         twist._target_heading_w[:] = want["turn"] * math.pi / 4
     else:  # no heading target (walk, dribble): each LEFT/RIGHT press = 0.2 rad/s of turning

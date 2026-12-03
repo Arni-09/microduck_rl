@@ -6505,6 +6505,75 @@ def dribble_ball_velocity_tracking(
     return torch.exp(-((vel - cmd).square().sum(dim=1)) / std**2)
 
 
+class BallDirectionCommand(VelocityCommandCommandOnly):
+    """Dribble command as a WORLD-frame ball velocity (DribbleBot-style): "move the ball that way at this speed".
+
+    Per env: a world heading `_target_heading_w` and a speed `_speed`. Every step the 61D twist slot gets
+      cmd[0:2] = speed·max(cos e, 0) × (cos e, sin e), e = target − robot yaw: desired ball velocity in the yaw
+                 frame, scaled down while the robot faces away (0 at ≥90°: turn first, then push)
+      cmd[2]   = clip(wrap(target − robot yaw), ±heading_clip)   heading error, a turn hint the walker already reads
+    so a target behind the robot reads (0, 0, ±clip): the robot has to turn round, and the goal stays put in
+    the world while it does (unlike a turn-rate command, which never ends). Rewards that compare against cmd
+    (ball_velocity, robot tracking, the follow gate) thereby all refer to this goal.
+    Resample: speed ~ U(ranges.lin_vel_x); target = robot yaw + U(±max_offset); rel_standing_envs → speed 0.
+    """
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        self._target_heading_w = torch.zeros(self.num_envs, device=self.device)
+        self._speed = torch.zeros(self.num_envs, device=self.device)
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        super()._resample_command(env_ids)
+        n = len(env_ids)
+        self._speed[env_ids] = torch.empty(n, device=self.device).uniform_(*self.cfg.ranges.lin_vel_x)
+        off = (torch.rand(n, device=self.device) * 2 - 1) * self.cfg.max_offset
+        self._target_heading_w[env_ids] = wrap_to_pi(self.robot.data.heading_w[env_ids] + off)
+        self._update_command()
+
+    def _update_command(self) -> None:
+        err = wrap_to_pi(self._target_heading_w - self.robot.data.heading_w)
+        speed = torch.where(self.is_standing_env, torch.zeros_like(self._speed), self._speed)
+        go = speed * torch.cos(err).clamp(min=0.0)  # facing away → turn first, push after (no backwards/sideways shove)
+        self.vel_command_b[:, 0] = go * torch.cos(err)
+        self.vel_command_b[:, 1] = go * torch.sin(err)
+        self.vel_command_b[:, 2] = torch.where(
+            speed > 0, err.clamp(-self.cfg.heading_clip, self.cfg.heading_clip), torch.zeros_like(err))
+
+    def _update_metrics(self) -> None:
+        pass  # robot-velocity error metrics don't apply; the exam measures the ball
+
+    def _debug_vis_impl(self, visualizer) -> None:
+        # One blue arrow: where the ball should go (world heading), length ∝ speed (min 0.15 so it shows).
+        pos = self.robot.data.root_link_pos_w.cpu().numpy()
+        yaw = self._target_heading_w.cpu().numpy()
+        sp = self._speed.clamp(min=0.15).cpu().numpy()
+        s, z = self.cfg.viz.scale * 2.0, self.cfg.viz.z_offset
+        for i in visualizer.get_env_indices(self.num_envs):
+            start = pos[i] + np.array([0.0, 0.0, z * s])
+            d = np.array([math.cos(yaw[i]), math.sin(yaw[i]), 0.0]) * sp[i] * s
+            visualizer.add_arrow(start, start + d, color=(0.2, 0.2, 0.6, 0.8), width=0.015)
+
+
+@_dataclass(kw_only=True)
+class BallDirectionCommandCfg(VelocityCommandCommandOnlyCfg):
+    max_offset: float = math.pi   # rad, target direction sampled within ± this of the robot's heading
+    heading_clip: float = 1.0     # rad, clip of the heading-error slot (walk normalizer std there ~0.49)
+
+    def build(self, env: ManagerBasedRlEnv) -> "BallDirectionCommand":
+        return BallDirectionCommand(self, env)
+
+
+def ball_direction_offset_curriculum(env: ManagerBasedRlEnv, env_ids, command_name: str = "twist",
+                                     stages: list | None = None) -> torch.Tensor:
+    """Widen BallDirectionCommand.max_offset in steps ({"step": env_steps, "max_offset": rad})."""
+    term = env.command_manager.get_term(command_name)
+    for st in stages or []:
+        if env.common_step_counter >= st["step"]:
+            term.cfg.max_offset = st["max_offset"]
+    return torch.tensor([term.cfg.max_offset])
+
+
 def dribble_ball_visible(env: ManagerBasedRlEnv, asset_name: str = "ball") -> torch.Tensor:
     """1 while the ball is inside the camera cone (true geometry, no dropout)."""
     return dribble_ball_in_camera_view(env, asset_name).float()

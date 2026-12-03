@@ -48,6 +48,7 @@ for the same frozen-normalizer reason.
 """
 
 import dataclasses
+import math
 import os
 
 import mujoco
@@ -497,4 +498,45 @@ def make_microduck_dribble_truth_env_cfg(play: bool = False) -> ManagerBasedRlEn
 
 MicroduckDribbleTruthRlCfg = dataclasses.replace(
     MicroduckDribbleRlCfg, experiment_name="dribble_truth", run_name="dribble_truth", max_iterations=500,
+)
+
+
+# ── Dribble toward a world direction (DribbleBot-style), 2026-12-03 ──────────
+# Six reward setups and a true-ball diagnostic (dribble-truth, 3 Dec) all end at ~0.1–0.15 rad/s turning with the
+# ball: a turn-RATE command never ends, and the ball reward is earned along the robot's own heading, so turning is
+# pure risk. Here the command is the world direction and speed the BALL should move (BallDirectionCommand): the goal
+# stays put while the robot turns, cmd slot 2 carries the heading error (a turn hint the walker already reads), and
+# every reward that reads the command (ball_velocity, speed/turn tracking, the follow gate) now refers to that goal,
+# so turning is how the reward is earned. Losing the ball ends the episode only at 1.0 m (was 0.5) so a turn that
+# lets the ball roll off can still be recovered.
+# Base: the free-head GC2093 dribbler (camera, ball memory, rewards unchanged); its turn-rate curriculum is replaced
+# by a direction curriculum: target within ±45° → ±90° (it 150) → ±180° (it 300).
+BALL_DIR_LOST_DIST = 1.0
+BALL_DIR_HEADING_CLIP = 1.0
+BALL_DIR_OFFSET_STAGES = [
+    {"step": 0,        "max_offset": math.pi / 4},
+    {"step": 150 * 24, "max_offset": math.pi / 2},
+    {"step": 300 * 24, "max_offset": math.pi},
+]
+
+
+def make_microduck_dribble_dir_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_dribble_head_env_cfg(play=play)
+    old = cfg.commands["twist"]
+    fields = {f.name: getattr(old, f.name) for f in dataclasses.fields(old)}
+    fields.update(rel_turn_in_place_envs=0.0, heading_clip=BALL_DIR_HEADING_CLIP,
+                  max_offset=math.pi if play else BALL_DIR_OFFSET_STAGES[0]["max_offset"])
+    cfg.commands["twist"] = microduck_mdp.BallDirectionCommandCfg(**fields)
+    cfg.curriculum.pop("turn_range", None)
+    if not play:
+        cfg.curriculum["direction_range"] = CurriculumTermCfg(
+            func=microduck_mdp.ball_direction_offset_curriculum,
+            params={"command_name": "twist", "stages": BALL_DIR_OFFSET_STAGES},
+        )
+    cfg.terminations["ball_lost"].params["max_dist"] = BALL_DIR_LOST_DIST
+    return cfg
+
+
+MicroduckDribbleDirRlCfg = dataclasses.replace(
+    MicroduckDribbleRlCfg, experiment_name="dribble_dir", run_name="dribble_dir", max_iterations=500,
 )

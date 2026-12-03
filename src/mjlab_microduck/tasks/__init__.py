@@ -64,6 +64,8 @@ from .microduck_dribble_env_cfg import (
     MicroduckDribbleTurnGateSymRlCfg,
     make_microduck_dribble_turngate_sym_env_cfg,
     make_microduck_dribble_head_env_cfg,
+    make_microduck_dribble_dir_env_cfg,
+    MicroduckDribbleDirRlCfg,
     make_microduck_dribble_truth_env_cfg,
     MicroduckDribbleTruthRlCfg,
     MicroduckDribbleHeadRlCfg,
@@ -272,6 +274,15 @@ register_mjlab_task(
     env_cfg=make_microduck_dribble_head_env_cfg(),
     play_env_cfg=make_microduck_dribble_head_env_cfg(play=True),
     rl_cfg=MicroduckDribbleHeadRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Dribble toward a world direction (DribbleBot-style ball-velocity command), from the free-head dribbler.
+register_mjlab_task(
+    task_id="Mjlab-DribbleDir-Flat-MicroDuck",
+    env_cfg=make_microduck_dribble_dir_env_cfg(),
+    play_env_cfg=make_microduck_dribble_dir_env_cfg(play=True),
+    rl_cfg=MicroduckDribbleDirRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
