@@ -39,4 +39,20 @@ def test_cfg():
     assert [s["max_offset"] for s in stages] == sorted(s["max_offset"] for s in stages) and stages[-1]["max_offset"] == math.pi
     assert d.terminations["ball_lost"].params["max_dist"] > h.terminations["ball_lost"].params["max_dist"]
     assert set(d.rewards) == set(h.rewards)  # same reward terms, new meaning of the command
+    assert d.rewards["ball_velocity"].func is mdp.dribble_ball_direction_velocity
+    tw = d.commands["twist"]
+    assert tw.resampling_time_range[0] >= 8.0 and tw.ranges.lin_vel_x[0] >= 0.1
+    assert h.commands["twist"].ranges.lin_vel_x[0] == 0.0  # parent cfg untouched
     assert load_env_cfg("Mjlab-DribbleDir-Flat-MicroDuck", play=True).commands["twist"].max_offset == math.pi
+
+
+def test_ball_reward_full_goal():
+    # goal 0.2 m/s along +x (world). Facing away does not matter: the reward reads the world goal, not the slot.
+    term = SimpleNamespace(is_standing_env=torch.tensor([False, False, False, True]), _speed=torch.full((4,), 0.2),
+                           _target_heading_w=torch.zeros(4))
+    vel = torch.tensor([[0.2, 0.0], [0.0, 0.0], [-0.2, 0.0], [0.0, 0.0]])
+    env = SimpleNamespace(command_manager=SimpleNamespace(get_term=lambda _: term),
+                          scene={"ball": SimpleNamespace(data=SimpleNamespace(root_link_lin_vel_w=vel))})
+    r = mdp.dribble_ball_direction_velocity(env, std=0.15)
+    assert abs(r[0] - 1) < 1e-6 and abs(r[1] - math.exp(-0.04 / 0.0225)) < 1e-5  # on goal / parked ball 17%
+    assert r[2] < r[1] and abs(r[3] - 1) < 1e-6                                   # wrong way worst / standing: still ball

@@ -511,8 +511,20 @@ MicroduckDribbleTruthRlCfg = dataclasses.replace(
 # lets the ball roll off can still be recovered.
 # Base: the free-head GC2093 dribbler (camera, ball memory, rewards unchanged); its turn-rate curriculum is replaced
 # by a direction curriculum: target within ±45° → ±90° (it 150) → ±180° (it 300).
+#
+# v2 (same day, before any run): three changes after the first draft —
+#   - ball_velocity reads the FULL world goal (mdp.dribble_ball_direction_velocity), not the twist slot. The slot is
+#     scaled to 0 while facing away (needed: the walker reads it as "walk this way", a goal behind would read "walk
+#     backwards, away from the ball"), but a reward on it paid 2.0 for parking the ball during a turn and forbade
+#     arcing round with it. Now a parked ball pays 17% while facing away; the policy picks how to turn.
+#   - target held 8–12 s (was the walk's 3–8 s): a 180° turn with the ball takes the start policy ~8 s, so most
+#     goals were replaced before the robot ever faced them and earned the push.
+#   - speed 0.1–0.3 m/s (was 0–0.3): below 0.1 a still ball already pays ~90% of the ball reward, so the direction
+#     carries no signal; previous dribblers also just stood at 0.1. Standing envs still teach "hold the ball".
 BALL_DIR_LOST_DIST = 1.0
 BALL_DIR_HEADING_CLIP = 1.0
+BALL_DIR_RESAMPLE_S = (8.0, 12.0)
+BALL_DIR_SPEED = (0.1, CMD_LIN_X[1])
 BALL_DIR_OFFSET_STAGES = [
     {"step": 0,        "max_offset": math.pi / 4},
     {"step": 150 * 24, "max_offset": math.pi / 2},
@@ -525,8 +537,11 @@ def make_microduck_dribble_dir_env_cfg(play: bool = False) -> ManagerBasedRlEnvC
     old = cfg.commands["twist"]
     fields = {f.name: getattr(old, f.name) for f in dataclasses.fields(old)}
     fields.update(rel_turn_in_place_envs=0.0, heading_clip=BALL_DIR_HEADING_CLIP,
+                  resampling_time_range=BALL_DIR_RESAMPLE_S,
+                  ranges=dataclasses.replace(old.ranges, lin_vel_x=BALL_DIR_SPEED),
                   max_offset=math.pi if play else BALL_DIR_OFFSET_STAGES[0]["max_offset"])
     cfg.commands["twist"] = microduck_mdp.BallDirectionCommandCfg(**fields)
+    cfg.rewards["ball_velocity"].func = microduck_mdp.dribble_ball_direction_velocity
     cfg.curriculum.pop("turn_range", None)
     if not play:
         cfg.curriculum["direction_range"] = CurriculumTermCfg(

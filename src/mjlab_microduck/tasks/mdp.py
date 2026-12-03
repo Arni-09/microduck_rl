@@ -6513,8 +6513,9 @@ class BallDirectionCommand(VelocityCommandCommandOnly):
                  frame, scaled down while the robot faces away (0 at ≥90°: turn first, then push)
       cmd[2]   = clip(wrap(target − robot yaw), ±heading_clip)   heading error, a turn hint the walker already reads
     so a target behind the robot reads (0, 0, ±clip): the robot has to turn round, and the goal stays put in
-    the world while it does (unlike a turn-rate command, which never ends). Rewards that compare against cmd
-    (ball_velocity, robot tracking, the follow gate) thereby all refer to this goal.
+    the world while it does (unlike a turn-rate command, which never ends). The robot rewards that compare against
+    cmd (speed/turn tracking, the follow gate) thereby refer to this goal; the ball reward reads the full goal
+    instead (dribble_ball_direction_velocity).
     Resample: speed ~ U(ranges.lin_vel_x); target = robot yaw + U(±max_offset); rel_standing_envs → speed 0.
     """
 
@@ -6562,6 +6563,22 @@ class BallDirectionCommandCfg(VelocityCommandCommandOnlyCfg):
 
     def build(self, env: ManagerBasedRlEnv) -> "BallDirectionCommand":
         return BallDirectionCommand(self, env)
+
+
+def dribble_ball_direction_velocity(
+    env: ManagerBasedRlEnv, command_name: str = "twist", std: float = 0.15, asset_name: str = "ball",
+) -> torch.Tensor:
+    """Gaussian on ball XY velocity vs the FULL world goal speed·(cos target, sin target) of a BallDirectionCommand.
+
+    Unlike dribble_ball_velocity_tracking (which reads the twist slot, scaled to 0 while the robot faces away),
+    this always asks for the ball to move toward the goal: a still ball while facing away pays exp(-speed²/std²)
+    (0.2 m/s → 17%), the full reward comes only once the ball rolls toward the target. How to get there (turn in
+    place, arc, push sideways) is the policy's choice. Standing envs: goal 0 → pays for a still ball."""
+    term = env.command_manager.get_term(command_name)
+    speed = torch.where(term.is_standing_env, torch.zeros_like(term._speed), term._speed)
+    goal = speed.unsqueeze(1) * torch.stack((torch.cos(term._target_heading_w), torch.sin(term._target_heading_w)), 1)
+    vel = env.scene[asset_name].data.root_link_lin_vel_w[:, :2]
+    return torch.exp(-(vel - goal).square().sum(dim=1) / std**2)
 
 
 def ball_direction_offset_curriculum(env: ManagerBasedRlEnv, env_ids, command_name: str = "twist",
