@@ -555,3 +555,53 @@ def make_microduck_dribble_dir_env_cfg(play: bool = False) -> ManagerBasedRlEnvC
 MicroduckDribbleDirRlCfg = dataclasses.replace(
     MicroduckDribbleRlCfg, experiment_name="dribble_dir", run_name="dribble_dir", max_iterations=500,
 )
+
+
+# ── Ablation: turn-RATE command with everything else as DribbleDir v2 (2026-12-04) ─────────────
+# DribbleDir turns 180° with the ball in ~4 s; every turn-rate dribbler stayed at ~0.1–0.15 rad/s. Which part did
+# it? This arm keeps the relative (turn-rate) command of dribble-head and copies every other DribbleDir v2 setting:
+# same start (dribble-head c2@750), seed, 500 it, rewards (functions and weights), targets held 8–12 s, speed
+# 0.1–0.3, ball lost at 1.0 m, turn-in-place share 5% (≈ DribbleDir's share of time spent facing >90° away).
+# Turn range ±0.6 → ±0.8 (it 150) → ±1.0 (it 300), paced like DribbleDir's ±45° → ±90° → ±180° and topping out
+# at its heading clip (1.0 rad/s). The ball reward is the usual yaw-frame one: under a rate command the commanded
+# ball direction IS the robot's own heading, so it already pays the full goal (there is no world goal to point at).
+# Same exam as DribbleDir (dribble_dir_exam: its heading-error encoding works as an outer P-controller for any
+# twist policy, like the baseline) + skill_exam dribble_head (constant turn-rate rows).
+DRIBBLE_RATE_STAGES = [
+    {"step": 0,        "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": 0.6},
+    {"step": 150 * 24, "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": 0.8},
+    {"step": 300 * 24, "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": BALL_DIR_HEADING_CLIP},
+]
+
+
+def make_microduck_dribble_rate_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_dribble_head_env_cfg(play=play)
+    tw = cfg.commands["twist"]
+    tw.resampling_time_range = BALL_DIR_RESAMPLE_S
+    tw.ranges.lin_vel_x = BALL_DIR_SPEED
+    tw.ranges.ang_vel_z = (-BALL_DIR_HEADING_CLIP, BALL_DIR_HEADING_CLIP) if play else (-0.6, 0.6)
+    if not play:
+        params = cfg.curriculum["turn_range"].params
+        params["velocity_stages"] = DRIBBLE_RATE_STAGES
+        params["lin_vel_min"] = BALL_DIR_SPEED[0]
+    cfg.terminations["ball_lost"].params["max_dist"] = BALL_DIR_LOST_DIST
+    return cfg
+
+
+MicroduckDribbleRateRlCfg = dataclasses.replace(
+    MicroduckDribbleRlCfg, experiment_name="dribble_rate", run_name="dribble_rate", max_iterations=500,
+)
+
+
+# ── Ablation: DribbleDir v2 but the ball reward reads the scaled twist slot (the v1 draft's reward) ───────────
+# The other half of "absolute heading or the new reward?": world-fixed goal kept, ONE change — while facing away
+# the ball reward asks for a still ball again (pays 2.0 for parking it during a turn), as in commit 3de43e61.
+def make_microduck_dribble_dir_slot_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_dribble_dir_env_cfg(play=play)
+    cfg.rewards["ball_velocity"].func = microduck_mdp.dribble_ball_velocity_tracking
+    return cfg
+
+
+MicroduckDribbleDirSlotRlCfg = dataclasses.replace(
+    MicroduckDribbleRlCfg, experiment_name="dribble_dir_slot", run_name="dribble_dir_slot", max_iterations=500,
+)

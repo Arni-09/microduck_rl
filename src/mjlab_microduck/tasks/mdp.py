@@ -3687,8 +3687,11 @@ def velocity_command_ranges_curriculum(
     update_lin_vel_y: bool = True,
     update_ang_vel_z: bool = True,
     forward_only: bool = False,
+    lin_vel_min: float = 0.0,
 ) -> torch.Tensor:
     """Update velocity command ranges based on training progress.
+
+    forward_only: lin_vel_x = (lin_vel_min, stage max) instead of (-max, max).
 
     Gradually increases the commanded velocity ranges to allow the robot to learn
     higher speeds progressively. Starts with smaller ranges for stable learning,
@@ -3729,7 +3732,7 @@ def velocity_command_ranges_curriculum(
 
     # Update command ranges
     if forward_only:
-        cfg.ranges.lin_vel_x = (0.0, current_lin_vel)
+        cfg.ranges.lin_vel_x = (lin_vel_min, current_lin_vel)
     else:
         cfg.ranges.lin_vel_x = (-current_lin_vel, current_lin_vel)
     if update_lin_vel_y:

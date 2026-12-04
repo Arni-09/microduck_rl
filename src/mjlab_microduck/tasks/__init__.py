@@ -66,6 +66,10 @@ from .microduck_dribble_env_cfg import (
     make_microduck_dribble_head_env_cfg,
     make_microduck_dribble_dir_env_cfg,
     MicroduckDribbleDirRlCfg,
+    make_microduck_dribble_rate_env_cfg,
+    MicroduckDribbleRateRlCfg,
+    make_microduck_dribble_dir_slot_env_cfg,
+    MicroduckDribbleDirSlotRlCfg,
     make_microduck_dribble_truth_env_cfg,
     MicroduckDribbleTruthRlCfg,
     MicroduckDribbleHeadRlCfg,
@@ -283,6 +287,22 @@ register_mjlab_task(
     env_cfg=make_microduck_dribble_dir_env_cfg(),
     play_env_cfg=make_microduck_dribble_dir_env_cfg(play=True),
     rl_cfg=MicroduckDribbleDirRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Ablations of DribbleDir: turn-rate command with DribbleDir's other settings / DribbleDir with the slot ball reward.
+register_mjlab_task(
+    task_id="Mjlab-DribbleRate-Flat-MicroDuck",
+    env_cfg=make_microduck_dribble_rate_env_cfg(),
+    play_env_cfg=make_microduck_dribble_rate_env_cfg(play=True),
+    rl_cfg=MicroduckDribbleRateRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+register_mjlab_task(
+    task_id="Mjlab-DribbleDirSlot-Flat-MicroDuck",
+    env_cfg=make_microduck_dribble_dir_slot_env_cfg(),
+    play_env_cfg=make_microduck_dribble_dir_slot_env_cfg(play=True),
+    rl_cfg=MicroduckDribbleDirSlotRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
