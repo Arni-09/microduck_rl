@@ -45,6 +45,7 @@ from .microduck_ball_kick_env_cfg import (
     MicroduckBallKickRlCfg,
     MicroduckBallKickSeeRlCfg,
 )
+from .microduck_pass_env_cfg import make_microduck_pass_env_cfg, MicroduckPassRlCfg
 from .microduck_dribble_env_cfg import (
     make_microduck_dribble_env_cfg,
     make_microduck_dribble2_env_cfg,
@@ -453,3 +454,12 @@ for _task_id, _make_cfg, _kw, _rl_cfg, _robot_cfg in _BACKLASH_TASKS:
         rl_cfg=_rl_cfg,
         runner_cls=MicroduckOnPolicyRunner,
     )
+
+# Pass — receive a pass rolled by a virtual partner and send it back (true ball, head freed at it 450), from the walker.
+register_mjlab_task(
+    task_id="Mjlab-Pass-Flat-MicroDuck",
+    env_cfg=make_microduck_pass_env_cfg(),
+    play_env_cfg=make_microduck_pass_env_cfg(play=True),
+    rl_cfg=MicroduckPassRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)

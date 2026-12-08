@@ -14,6 +14,11 @@ Until the first sighting the robot turns in place (head HOME: balls start >= 0.4
 ~0.43 m). Head: CLOSE_HEAD once the estimate is < 0.45 m (back to HOME > 0.55 m) and for the first half of
 the settle; HOME otherwise.
 Reports: reached, time, ball pushed during approach, placement error at handover, kick direction error.
+--pass=<deg>: a PASS instead of a ball at rest. The ball rolls in from a passer 0.4-1.0 m away at bearing within
+±deg of the robot's heading (mdp.reset_pass_ball: Pass-env rolling ball, μ_roll 0.002-0.006, arrives at 0-0.2 m/s
+at the feet), and the target is back toward the passer (± 5°). The robot faces the passer until the ball has
+stopped (< 5 cm/s), then lines up and kicks as above, except that a robot already behind the ball (it faces the
+passer with the ball at its toes) steps straight to the kick pose instead of orbiting. Graded: kicked back within 20° of the passer, time to kick.
 """
 import math
 import os
@@ -25,7 +30,7 @@ KICK_SPOT = (0.09, -0.042)  # ball centre in the robot yaw frame for the right-f
 V_MAX, VY_MAX, W_MAX = 0.25, 0.1, 0.6
 VX_MIN, VY_MIN, WZ_MIN = 0.1, 0.08, 0.25  # command floors (walker dead zone)
 APPROACH_S, SETTLE_S, KICK_S = 25.0, 1.0, 3.0
-DONE_POS, DONE_YAW = 0.015, math.radians(5)  # handover tolerance (kick exam: ~1.5 cm keeps it near-straight)
+DONE_POS, DONE_YAW = float(os.environ.get("DONE_POS", 0.015)), math.radians(5)  # handover tolerance (kick exam: ~1.5 cm keeps it near-straight)
 DET_HZ, DET_LAT_STEPS = 10, 3   # --detector: frame rate, latency (3 steps = 60 ms)
 CLOSE_HEAD = (0.15, 1.15)       # Δneck_pitch, Δhead_pitch from HOME: ball 8 cm-1 m in view (camera_view.py)
 HEAD_OBS = slice(51, 53)        # actor obs: 48 proprio + twist(3) → head command [neck, head, yaw, roll]
@@ -36,7 +41,7 @@ def wrap(a):
     return torch.atan2(torch.sin(a), torch.cos(a))
 
 
-def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False):
+def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False, pass_deg=None):
     import torch
     from dataclasses import asdict
     from mjlab.envs import ManagerBasedRlEnv
@@ -76,6 +81,13 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False):
         ball.write_root_link_velocity_to_sim(torch.zeros(len(env_ids), 6, device=env.device), env_ids)
 
     cfg.events["reset_ball"].func, cfg.events["reset_ball"].params = place, {}
+    if pass_deg is not None:
+        import dataclasses
+        from mjlab_microduck.robot.microduck_constants import MICRODUCK_BALL_CFG
+        from mjlab_microduck.tasks.microduck_dribble_env_cfg import _rolling_ball_spec
+        cfg.scene.entities["ball"] = dataclasses.replace(MICRODUCK_BALL_CFG, spec_fn=_rolling_ball_spec)
+        cfg.events["reset_ball"].func = mdp.reset_pass_ball
+        cfg.events["reset_ball"].params = {"dist": (0.4, 1.0), "bearing_deg": pass_deg, "arrive_speed": (0.0, 0.2)}
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu"))
     pols = []
     for ckpt, task in ((walk_ckpt, "Mjlab-Velocity-Flat-MicroDuck"), (kick_ckpt, kick_task)):
@@ -87,7 +99,14 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False):
     robot, ball, tm = u.scene["robot"], u.scene["ball"], u.termination_manager
     twist = u.command_manager.get_term("twist")
     twist.cfg.resampling_time_range = (1e9, 1e9)
+    if pass_deg is not None:  # rolling friction per robot (read by reset_pass_ball), then re-roll the passes
+        fr, gid = u.sim.model.geom_friction, ball.indexing.geom_ids[0]
+        assert fr.dim() == 3, "geom_friction not per-env"
+        fr[:, gid, 2] = torch.empty(N).uniform_(mdp.PASS_ROLL_MU[0], mdp.PASS_ROLL_MU[-1], generator=g)
     u.reset(seed=0)
+    if pass_deg is not None:
+        target = mdp._pass_state(u)["target_w"].clone()
+        aim = target + math.radians(aim_deg)
     obs = env.get_observations()
     assert obs["actor"].shape[1] == 61
     if detector:
@@ -104,6 +123,7 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False):
         det_rows = []  # (true dist, centre in frame, detected, |err| m, blob at edge, close head, phase)
         frames, t_render = 0, 0.0
     fell_phase = torch.full((N,), -1)
+    t_stop = torch.full((N,), float("nan"))  # --pass: when the incoming ball first slows below 5 cm/s
     ball0 = ball.data.root_link_pos_w[:, :2].clone()
 
     phase = torch.zeros(N, dtype=torch.long)  # 0 approach, 1 settle, 2 kick
@@ -157,6 +177,8 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False):
             xr, yr = rel[:, 0] * gx + rel[:, 1] * gy, -rel[:, 0] * gy + rel[:, 1] * gx
             phi = torch.atan2(yr, xr)  # pi = directly behind the ball
             behind = (xr < -0.12) & (yr.abs() < 0.08 + 0.4 * (-xr - 0.12))
+            if pass_deg is not None:  # received facing the passer, ball at the toes: side-step onto the spot, no orbit
+                behind |= (xr < -0.03) & (yr.abs() < 0.08)
             side = torch.where(yr >= 0, 1.0, -1.0)
             phi_w = phi + side * 0.6  # step 35 deg along the circle towards behind
             r_w = torch.clamp(rel.norm(dim=1), min=R_ORBIT)
@@ -201,6 +223,12 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False):
                 est = torch.where(to_kick[:, None], hand, u._kick_ball_est)
                 u._kick_ball_est = torch.where((phase == 2)[:, None], est, 0.0)
 
+            if pass_deg is not None:  # receive: face the passer while the ball is still rolling
+                rolling = ball.data.root_link_lin_vel_w[:, :2].norm(dim=1) > 0.05
+                t_stop = torch.where(~rolling & t_stop.isnan(), t / 50, t_stop)
+                ew = wrap(target - yaw)
+                wz_r = torch.where(ew.abs() > math.radians(3), torch.sign(ew) * torch.clamp((2.0 * ew).abs(), WZ_MIN, W_MAX), 0.0)
+                vx, vy, wz = torch.where(rolling, 0.0, vx), torch.where(rolling, 0.0, vy), torch.where(rolling, wz_r, wz)
             moving = phase == 0
             twist.vel_command_b[:, 0] = torch.where(moving, vx, 0.0)
             twist.vel_command_b[:, 1] = torch.where(moving, vy, 0.0)
@@ -239,6 +267,11 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False):
           f"{deg(kdir[kicked].mean()):+.1f} ± {deg(kdir[kicked].std()):.1f} deg, within 10 deg: "
           f"{(deg(kdir[kicked]).abs() <= 10).float().mean():.0%}, within 20 deg: {(deg(kdir[kicked]).abs() <= 20).float().mean():.0%}")
     r_ok = ~torch.isnan(t_reach)
+    if pass_deg is not None:
+        good = kicked & (deg(kdir).abs() <= 20)
+        print(f"PASS ±{pass_deg:.0f}°: returned within 20° of the passer {good.float().mean():.0%} of robots; "
+              f"kick starts {(t_reach[r_ok] + SETTLE_S).mean():.1f} s after the pass (mean, reached), "
+              f"ball travel after kick {kd.norm(dim=1)[kicked].median():.2f} m median; ball stopped at {t_stop.nanmean():.1f} s mean")
     print(f"falls by phase (approach/settle/kick): {[int((fell_phase == k).sum()) for k in range(3)]}; "
           f"falls among reached {int((fell & r_ok).sum())}/{int(r_ok.sum())}, timed out {int((fell & ~r_ok).sum())}/{int((~r_ok).sum())}")
     if detector:
@@ -266,4 +299,6 @@ if __name__ == "__main__":
     import mjlab_microduck.tasks  # noqa: F401
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     walk, kick, *aim = args
-    main(walk, kick, float(aim[0]) if aim else 8.0, see="--see" in sys.argv, detector="--detector" in sys.argv)
+    pd = [float(a.split("=")[1]) for a in sys.argv if a.startswith("--pass=")]
+    main(walk, kick, float(aim[0]) if aim else 8.0, see="--see" in sys.argv, detector="--detector" in sys.argv,
+         pass_deg=pd[0] if pd else None)

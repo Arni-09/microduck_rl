@@ -13,8 +13,13 @@ ease in and out. Add a clip = add one CLIPS line. Segment = (seconds, label, for
   turn:    rad/s (+ = left) on tasks without a heading target (walk, dribble),
            target heading in degrees from the start heading (+ = left) on heading tasks
            (Swizzle*), ignored where the task disables heading (Rollers, Stride2).
-The 20 s training time-out is lifted for rendering (the policy sees no clock); episodic tasks
-(kick, get-up) keep their short episodes, which is what respawns the ball / fall.
+The 20 s training time-out is lifted for rendering (the policy sees no clock).
+Episodic clips (EPISODIC: kick, get-up) are a list of attempts instead, (seconds, label, reset params):
+each attempt resets the env itself (episode time-out lifted), overriding the named reset event's params
+so every ball spot / fall pose is chosen, not drawn (torch is seeded per attempt). The policy is then
+held off for HOLD_S so the "before" is visible: "joints" keeps physics running with the joints held where
+the reset left them (the fallen robot settles on the floor), "pause" shows the reset state still (an
+unpowered stand tips over within ~1 s). The rest of the attempt shows the action and lets it settle.
 """
 import math
 import sys
@@ -38,12 +43,22 @@ W, H = 960, 540
 THROTTLE_TASKS = {"Mjlab-Velocity-Flat-MicroDuck-Rollers", "Mjlab-Velocity-Swizzle-MicroDuck"}
 BAR_MAX = 0.8  # m/s, right end of the speed bar
 RAMP = {"fwd": 0.15, "turn": 0.2, "heading": 15.0}  # slew per second: m/s (or throttle), rad/s, degrees
+HOLD_S = 1.5  # episodic clips: policy off after each reset
+KICK_SPOT = (0.105, -0.042)  # BallKickSee nominal ball centre in the robot's yaw frame (+y = left)
+FACE_DOWN = {"face_down_prob": 1.0, "face_up_prob": 0.0, "sitting_prob": 0.0, "standing_prob": 0.0}  # get-up start poses
+FACE_UP = {**FACE_DOWN, "face_down_prob": 0.0, "face_up_prob": 1.0}
+# episodic step id: (reset event whose params each attempt overrides, params set for every attempt, hold kind)
+EPISODIC = {"legs-5-kick": ("reset_ball", {"noise_xy": 0.0}, "pause"),
+            "legs-6-getup": ("set_ground_state", {**FACE_DOWN, "face_up_roll_max": 0.0}, "joints")}
 
 DRIBBLE = [(2, "stand", 0, 0), (8, "forward 0.2", 0.2, 0), (10, "forward 0.3", 0.3, 0),
            (7, "forward 0.2", 0.2, 0), (3, "stop", 0, 0)]
 DRIBBLE_TURN = [(2, "stand", 0, 0), (5, "forward 0.2", 0.2, 0), (18, "forward 0.2 + turn left 0.4", 0.2, 0.4),
                 (3, "forward 0.2", 0.2, 0), (2, "stop", 0, 0)]
 BALL_CAM = (1.0, 140.0)
+# DribbleDir: turn = world direction the BALL should go, degrees from the start heading; it jumps (held goal, as trained)
+DRIBBLE_DIR = [(2, "stand", 0, 0), (6, "ball goal: straight ahead", 0.2, 0), (9, "ball goal: 90° left", 0.2, 90),
+               (11, "ball goal: 180° round (90° right of start)", 0.2, -90), (4, "stop", 0, -90)]
 GLIDE = [(2, "stand", 0, 0), (6, "throttle 0.5, straight", 0.5, 0), (7, "throttle 0.5, heading +45° (left)", 0.5, 45),
          (7, "throttle 0.5, heading +90° (left)", 0.5, 90), (8, "throttle 0.5, heading +135° (left)", 0.5, 135)]
 
@@ -65,10 +80,20 @@ CLIPS = {
                                "dribble-turn-tightgate-from-turngate1497-s1/model_499.pt", DRIBBLE_TURN, BALL_CAM),
     "legs-3h-dribble-head": ("Legs 3h · Free head", "Mjlab-DribbleHead-Flat-MicroDuck",
                              "dribble-head-from-turngate1497-s1-c2/model_750.pt", DRIBBLE_TURN, BALL_CAM),
+    "legs-3i-dribble-truth": ("Legs 3i · True ball position", "Mjlab-DribbleTruth-Flat-MicroDuck",
+                              "dribble-truth-walk-s1-c2/model_998.pt", DRIBBLE_TURN, BALL_CAM),
+    "legs-3j-dribble-dir": ("Legs 3j · Dribble to a direction", "Mjlab-DribbleDir-Flat-MicroDuck",
+                            "dribble-dir-from-head750-s1/model_499.pt", DRIBBLE_DIR, BALL_CAM),
+    # PLAIN: the task's own commands and resets (ball rolled in by the virtual passer each 8 s episode)
+    "legs-7-pass-rl": ("Legs 7 · Pass, trained (150 it)", "Mjlab-Pass-Flat-MicroDuck",
+                       "pass-from-walk38250-s1/model_149.pt", 32, BALL_CAM),
     "legs-5-kick": ("Legs 5 · Kick-see (500 it)", "Mjlab-BallKickSee-Flat-MicroDuck", "kick-see-from-pollenkick2000-s1/model_499.pt",
-                    [(30, "kick (new ball every 5 s)", 0, 0)], (0.9, 140.0)),
+                    [(4.5, "ball on its spot", {"offset": KICK_SPOT}),
+                     (4.5, "ball 3 cm left of its spot", {"offset": (KICK_SPOT[0], KICK_SPOT[1] + 0.03)}),
+                     (4.5, "ball 2 cm right of its spot", {"offset": (KICK_SPOT[0], KICK_SPOT[1] - 0.02)})],
+                    (0.9, 140.0)),
     "legs-6-getup": ("Legs 6 · Get up (Pollen)", "Mjlab-StandUp-Flat-MicroDuck", "pollen-stand/model_9750.pt",
-                     [(30, "get up (new fall every 6 s)", 0, 0)], (1.0, 120.0)),
+                     [(5, "lying face down", FACE_DOWN), (5, "lying on its back", FACE_UP), (5, "lying face down", FACE_DOWN)], (1.0, 120.0)),
     "skates-1-stride": ("Skates 1 · Stride", "Mjlab-Velocity-Flat-MicroDuck-Rollers", "skate-seed1/model_9999.pt", [
         (3, "stand", 0, 0), (12, "throttle 0.3", 0.3, 0), (15, "throttle 0.6", 0.6, 0)]),
     "skates-2-glide": ("Skates 2 · Glide", "Mjlab-Velocity-Swizzle-MicroDuck", "swizzle-seed1/model_5999.pt", GLIDE),
@@ -101,16 +126,26 @@ def yaw_of(q: torch.Tensor) -> float:
     return math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
 
-def hud(frame: np.ndarray, lines: list[str], asked: float | None, actual: float, legend: str) -> np.ndarray:
+def heading_of(q: torch.Tensor) -> float:
+    """Facing direction that stays defined lying down: body x, or body z (the spine) when x points at floor/sky."""
+    w, x, y, z = q.tolist()
+    ex = (1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y))
+    ez = (2 * (x * z + w * y), 2 * (y * z - w * x))
+    return math.atan2(ex[1] - ex[2] * ez[1], ex[0] - ex[2] * ez[0])
+
+
+def hud(frame: np.ndarray, lines: list[str], asked: float | None, actual: float | None, legend: str) -> np.ndarray:
     img = Image.fromarray(frame).convert("RGBA")
     over = Image.new("RGBA", img.size)
     d = ImageDraw.Draw(over)
     wbox = max(430, 32 + max(d.textlength(s, font=F_BIG if i == 0 else F) for i, s in enumerate(lines)))
-    d.rounded_rectangle((8, 8, wbox, 22 + 26 * len(lines) + 30), 10, fill=(0, 0, 0, 120))
+    d.rounded_rectangle((8, 8, wbox, 22 + 26 * len(lines) + (30 if actual is not None else 4)), 10, fill=(0, 0, 0, 120))
     for i, s in enumerate(lines):
         d.text((20, 16 + 26 * i), s, font=F_BIG if i == 0 else F, fill=(255, 255, 255, 255))
     # speed bar: yellow fill = actual, white tick = asked
     x0, x1, y = 20, 418, 22 + 26 * len(lines)
+    if actual is None:  # no speed bar
+        return np.asarray(Image.alpha_composite(img, over).convert("RGB"))
     d.rectangle((x0, y, x1, y + 14), outline=(200, 200, 200, 255))
     d.rectangle((x0, y, x0 + (x1 - x0) * min(max(actual, 0), BAR_MAX) / BAR_MAX, y + 14), fill=(255, 220, 0, 230))
     if asked is not None:
@@ -120,7 +155,36 @@ def hud(frame: np.ndarray, lines: list[str], asked: float | None, actual: float,
     return np.asarray(Image.alpha_composite(img, over).convert("RGB"))
 
 
+def render_plain(step_id: str) -> Path:
+    """Task as trained: its own commands, resets and events (pushes off), title + clock HUD only."""
+    title, task, ckpt, secs, (dist, az) = CLIPS[step_id]
+    cfg = load_env_cfg(task, play=True)
+    cfg.scene.num_envs = 1
+    cfg.events.pop("push_robot", None)
+    cfg.viewer.width, cfg.viewer.height = W, H
+    cfg.viewer.distance, cfg.viewer.elevation, cfg.viewer.azimuth = dist, -25.0, az
+    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu", render_mode="rgb_array"))
+    runner = load_runner_cls(task)(env, asdict(load_rl_cfg(task)), device="cpu")
+    runner.load(str(ROOT / "ckpts" / ckpt), load_cfg={"actor": True}, strict=True, map_location="cpu")
+    policy = runner.get_inference_policy(device="cpu")
+    u = env.unwrapped
+    u.reset(seed=0)
+    obs, fps, path = env.get_observations(), round(1 / u.step_dt), OUT / f"{step_id}.mp4"
+    with imageio.get_writer(path, fps=fps, codec="libx264", pixelformat="yuv420p", macro_block_size=1, quality=None,
+                            output_params=["-crf", "27", "-preset", "slow", "-movflags", "+faststart"]) as w, \
+            torch.inference_mode():
+        for k in range(secs * fps):
+            obs, *_ = env.step(policy(obs))
+            w.append_data(hud(u.render(), [f"{title}   t {k / fps:4.1f} s", "ball rolled in from the partner's spot"],
+                              None, None, ""))
+    env.close()
+    print(f"{step_id}: {secs} s, {path.stat().st_size / 1e6:.1f} MB")
+    return path
+
+
 def render(step_id: str) -> Path:
+    if isinstance(CLIPS[step_id][3], int):
+        return render_plain(step_id)
     title, task, ckpt, segs, *cam = CLIPS[step_id]
     dist, az = cam[0] if cam else (0.9, 120.0)
     throttle = task in THROTTLE_TASKS
@@ -142,6 +206,12 @@ def render(step_id: str) -> Path:
     if cfg.episode_length_s >= 20:  # lift the training time-out; short episodic tasks keep theirs
         cfg.episode_length_s = sum(s[0] for s in segs) + 10
     cfg.viewer.distance, cfg.viewer.elevation = dist, -25.0
+    if step_id in EPISODIC:  # the script resets per attempt; no time-out, no curriculum rewriting the reset params
+        event_name, base, _ = EPISODIC[step_id]
+        cfg.episode_length_s = sum(s[0] for s in segs) + 10
+        for c in [c for c, t in cfg.curriculum.items() if t.params.get("event_name") == event_name]:
+            cfg.curriculum.pop(c)
+        cfg.events[event_name].params.update(base)
 
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu", render_mode="rgb_array"))
     runner = load_runner_cls(task)(env, asdict(load_rl_cfg(task)), device="cpu")
@@ -150,7 +220,8 @@ def render(step_id: str) -> Path:
     u = env.unwrapped
     robot, twist = u.scene["robot"], u.command_manager.get_term("twist")
     heading_task = hasattr(twist, "_target_heading_w")
-    can_turn = not heading_task or twist._heading_max > 0
+    can_turn = not heading_task or getattr(twist, "_heading_max", 1) > 0
+    ball_dir = hasattr(twist, "_speed")  # BallDirectionCommand: its own update rewrites vel_command_b from these
     hist = deque(maxlen=25)  # 0.5 s of (vx_b, wz, vx_w, vy_w)
 
     asked = {"vw": np.zeros(2)}  # asked world velocity, set each step below
@@ -168,6 +239,10 @@ def render(step_id: str) -> Path:
     twist._debug_vis_impl = draw
 
     u.reset(seed=0)
+    if step_id in EPISODIC:
+        path = render_attempts(step_id, env, policy, title, segs, az)
+        env.close()
+        return path
     yaw0 = yaw = yaw_of(robot.data.root_link_quat_w[0])
     unwrapped_yaw, cam_yaw, des_yaw, resets, stats = 0.0, 0.0, 0.0, 0, []  # yaws relative to clip start
     camera = u._offline_renderer._cam
@@ -185,10 +260,13 @@ def render(step_id: str) -> Path:
 
     def set_cmd(k):
         _, _, fwd_t, turn_t = seg_at(k)
-        for i, (tgt, rate) in enumerate(((fwd_t, RAMP["fwd"]), (turn_t, RAMP["heading" if heading_task else "turn"]))):
+        turn_rate = 1e9 if ball_dir else RAMP["heading" if heading_task else "turn"]
+        for i, (tgt, rate) in enumerate(((fwd_t, RAMP["fwd"]), (turn_t, turn_rate))):
             cmd[i] += float(np.clip(tgt - cmd[i], -rate * u.step_dt, rate * u.step_dt))
         fwd, turn = cmd
         twist.vel_command_b[:, 0], twist.vel_command_b[:, 1] = fwd, 0.0
+        if ball_dir:
+            twist._speed[:] = fwd
         if heading_task:
             twist._target_heading_w[:] = yaw0 + math.radians(turn)
         else:
@@ -239,6 +317,96 @@ def render(step_id: str) -> Path:
         rows = [s for s in stats if s[0] == i][-75:]
         print(f"  {label:38s} vx {np.mean([r[1] for r in rows]):+.2f} m/s  wz {np.mean([r[2] for r in rows]):+.2f} rad/s"
               f"  heading {rows[-1][3]:+.0f}° (asked {rows[-1][4]:+.0f}°, error {rows[-1][3] - rows[-1][4]:+.0f}°)")
+    return path
+
+
+def render_attempts(step_id: str, env, policy, title: str, segs: list, az: float) -> Path:
+    """Episodic clip: per attempt, reset with that attempt's params, hold still HOLD_S, then run the policy."""
+    u = env.unwrapped
+    robot, twist = u.scene["robot"], u.command_manager.get_term("twist")
+    event_name, _, hold_kind = EPISODIC[step_id]
+    ev = u.event_manager.get_term_cfg(event_name).params
+    kick = "ball" in u.scene.entities
+    ball = u.scene["ball"] if kick else None
+    act = u.action_manager.get_term("joint_pos")
+    camera = u._offline_renderer._cam
+    fps = round(1 / u.step_dt)
+    hold_n = round(HOLD_S * fps)
+    mark = {}  # kick: ball start + target direction (world)
+
+    def draw(vis):  # green = kick target from the ball's start, yellow = the ball's path so far
+        if "b0" in mark:
+            a = np.array([*mark["b0"], 0.012])
+            vis.add_arrow(a, a + np.array([*mark["dir"], 0]) * 0.35, color=(0.1, 0.85, 0.2, 0.9), width=0.012)
+            b = ball.data.root_link_pos_w[0, :2].cpu().numpy()
+            if np.linalg.norm(b - mark["b0"]) > 0.03:
+                vis.add_arrow(a + [0, 0, 0.004], np.array([*b, 0.016]), color=(1.0, 0.9, 0.0, 0.9), width=0.012)
+    twist._debug_vis_impl = draw
+
+    path = OUT / f"{step_id}.mp4"
+    legend = ("green = kick target (straight ahead), yellow = where the ball went" if kick else
+              f"each attempt: dropped, held still {HOLD_S:g} s, then the policy gets up")
+    what = "kick" if kick else "get-up"
+    n_total, summary = 0, []
+    with imageio.get_writer(path, fps=fps, codec="libx264", pixelformat="yuv420p", macro_block_size=1, quality=None,
+                            output_params=["-crf", "27", "-preset", "slow", "-movflags", "+faststart"]) as w, \
+            torch.inference_mode():
+        for i, (secs, label, params) in enumerate(segs):
+            ev.update(params)
+            torch.manual_seed(i)
+            u.reset()
+            obs = env.get_observations()
+            hd = cam_yaw = heading_of(robot.data.root_link_quat_w[0])
+            hold = (robot.data.joint_pos[:, act.target_ids] - act.offset
+                    + robot.data.encoder_bias[:, act.target_ids]) / act.scale
+            if kick:
+                mark["b0"] = ball.data.root_link_pos_w[0, :2].cpu().numpy().copy()
+                mark["dir"] = np.array([math.cos(hd), math.sin(hd)])
+            up_at, top, ang = None, 0.0, None
+            for k in range(round(secs * fps)):
+                held = k < hold_n
+                if held and hold_kind == "pause":
+                    dones = torch.zeros(1)
+                else:
+                    obs, _, dones, _ = env.step(hold if held else policy(obs))
+                if dones.any():
+                    print(f"  ! unplanned episode reset in attempt {i + 1} at {k / fps:.1f} s", flush=True)
+                h = heading_of(robot.data.root_link_quat_w[0])
+                hd += math.atan2(math.sin(h - hd), math.cos(h - hd))
+                cam_yaw += (hd - cam_yaw) / 75  # camera follows the heading with a ~1.5 s lag
+                camera.azimuth = math.degrees(cam_yaw) + az
+                lines = [f"{title}   t {(n_total + k) / fps:4.1f} s", f"{what} {i + 1}/{len(segs)}: {label}"]
+                if kick:
+                    d = ball.data.root_link_pos_w[0, :2].cpu().numpy() - mark["b0"]
+                    spd = float(torch.linalg.norm(ball.data.root_link_lin_vel_w[0, :2]))
+                    top = max(top, spd)
+                    if np.linalg.norm(d) > 0.03:
+                        f = mark["dir"]
+                        ang = math.degrees(math.atan2(f[0] * d[1] - f[1] * d[0], f @ d))
+                    lines.append("now: standing, ball placed (policy waits)" if held else "now: policy on, kick")
+                    lines.append(f"target straight ahead (+0°)   ball {spd:.2f} m/s, "
+                                 + ("—" if ang is None else f"{ang:+.0f}° ({'left' if ang > 0 else 'right'})"))
+                else:
+                    z = robot.data.root_link_pos_w[0, 2].item()
+                    tilt = math.degrees(math.acos(max(-1.0, min(1.0, -robot.data.projected_gravity_b[0, 2].item()))))
+                    still = robot.data.joint_vel.abs().max().item() < 1.0  # up = upright and the motion finished
+                    if not held and up_at is None and z > 0.105 and tilt < 15 and still:
+                        up_at = (k - hold_n) / fps
+                    lines.append(f"now: lying still (policy off for {HOLD_S:g} s)" if held else
+                                 "now: policy on, getting up" if up_at is None else
+                                 f"now: standing (up {up_at:.1f} s after policy on)")
+                    lines.append(f"trunk height {z:.3f} m (stand 0.115)   tilt {tilt:3.0f}°")
+                w.append_data(hud(u.render(), lines, None, None, legend))
+            n_total += round(secs * fps)
+            if kick:
+                d = ball.data.root_link_pos_w[0, :2].cpu().numpy() - mark["b0"]
+                summary.append(f"  {label:30s} ball {ang if ang is not None else float('nan'):+.0f}° off target, "
+                               f"top {top:.2f} m/s, {np.linalg.norm(d):.2f} m travelled")
+            else:
+                summary.append(f"  {label:30s} " + (f"up {up_at:.1f} s after policy on" if up_at is not None else "NOT up")
+                               + f", end height {z:.3f} m tilt {tilt:.0f}°")
+    print(f"{step_id}: {n_total / fps:.1f} s, {path.stat().st_size / 1e6:.1f} MB")
+    print("\n".join(summary))
     return path
 
 

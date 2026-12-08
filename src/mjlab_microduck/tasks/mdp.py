@@ -6604,6 +6604,189 @@ def dribble_ball_lost(env: ManagerBasedRlEnv, max_dist: float = 0.5, asset_name:
     return dribble_ball_pos_yaw(env, asset_name).norm(dim=1) > max_dist
 
 
+# =============================================================================
+# Pass task — receive a pass rolled by a virtual partner, send it back
+# =============================================================================
+# One robot per env; the partner is only a spawn point (see microduck_pass_env_cfg.py).
+# Stopping-distance table D(μ_roll, v): how far a ball rolling at v still goes before it stops, MEASURED in the Pass
+# env (2026-12-03, launches at 1.2 and 0.6 m/s gave the same curve → memoryless, so launch speeds can be back-solved
+# from it). Deceleration is NOT constant: the ball creeps at low speed (a(v) rises with v), and at μ ≤ 0.001 it
+# barely stops. The v = 1.5 column is extrapolated with a∞ ≈ 150·μ (measured high-speed deceleration).
+PASS_ROLL_MU = (0.002, 0.003, 0.004, 0.005, 0.006)
+PASS_ROLL_V = (0.0, 0.1, 0.2, 0.3, 0.4, 0.6, 0.8, 1.0, 1.5)
+PASS_ROLL_D = (
+    (0.0, 0.102, 0.247, 0.423, 0.610, 1.023, 1.469, 2.007, 4.09),
+    (0.0, 0.049, 0.124, 0.207, 0.303, 0.511, 0.788, 1.164, 2.55),
+    (0.0, 0.030, 0.076, 0.124, 0.179, 0.336, 0.544, 0.811, 1.85),
+    (0.0, 0.021, 0.049, 0.082, 0.129, 0.247, 0.412, 0.642, 1.475),
+    (0.0, 0.015, 0.037, 0.061, 0.102, 0.201, 0.338, 0.532, 1.226),
+)
+
+
+def _pass_state(env: ManagerBasedRlEnv) -> dict:
+    """Per-env pass state: partner bearing (world yaw, rad), armed (ball came within reach), done (pass paid)."""
+    st = getattr(env, "_pass_state", None)
+    if st is None:
+        z = torch.zeros(env.num_envs, device=env.device)
+        st = {"target_w": z.clone(), "armed": z.bool(), "done": z.bool()}
+        env._pass_state = st
+    return st
+
+
+def pass_launch_speed(mu: torch.Tensor, dist: torch.Tensor, arrive: torch.Tensor) -> torch.Tensor:
+    """Launch speed so a ball on rolling friction ``mu`` arrives at speed ``arrive`` after ``dist`` m:
+    D(v0) = dist + D(arrive), inverted on the measured PASS_ROLL_D table (μ clamped to the table's range)."""
+    mu_, d_, a_ = (t.detach().cpu().numpy() for t in (mu, dist, arrive))
+    table = np.asarray(PASS_ROLL_D)
+    rows = np.stack([np.interp(mu_, PASS_ROLL_MU, table[:, k]) for k in range(len(PASS_ROLL_V))], 1)  # (n, V)
+    v0 = [np.interp(d_[i] + np.interp(a_[i], PASS_ROLL_V, rows[i]), rows[i], PASS_ROLL_V) for i in range(len(mu_))]
+    return torch.tensor(np.asarray(v0), dtype=torch.float, device=mu.device)
+
+
+def reset_pass_ball(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    dist: tuple = (0.3, 0.6),
+    bearing_deg: float = 20.0,
+    arrive_speed: tuple = (0.0, 0.2),
+    kick_spot: float = 0.14,
+    aim_noise: float = 0.03,
+    target_noise_deg: float = 5.0,
+    ball_radius: float = 0.035,
+    asset_name: str = "ball",
+):
+    """Roll a pass at the robot from a virtual partner.
+
+    Partner at U(dist) from the robot, bearing U(±bearing_deg) off its heading. The ball starts there and rolls
+    (no slip) toward the spot ``kick_spot`` m in front of the robot once it faces the partner, ± ``aim_noise``
+    sideways. The launch speed is back-solved from the measured stopping-distance table at this env's sampled rolling
+    friction (pass_launch_speed) so the ball arrives at U(arrive_speed); 0 = the ball stops on the spot.
+    Return target = partner bearing ± U(target_noise_deg): what the real robot gets from the incoming ball track.
+
+    Must run AFTER the robot reset and the ball friction DR (reads the sampled μ); reads the robot root from qpos
+    (root_link_pos_w lags until the next forward()), like reset_ball_in_front_of_foot.
+    """
+    if env_ids is None or len(env_ids) == 0:
+        return
+    env_ids = env_ids.to(env.device)
+    robot: Entity = env.scene["robot"]
+    ball: Entity = env.scene[asset_name]
+    n, dev = len(env_ids), env.device
+    u = lambda lo, hi: torch.empty(n, device=dev).uniform_(lo, hi)
+
+    root = env.sim.data.qpos[env_ids][:, robot.indexing.free_joint_q_adr]
+    qw, qx, qy, qz = root[:, 3], root[:, 4], root[:, 5], root[:, 6]
+    yaw = torch.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+    b = math.radians(bearing_deg)
+    th = yaw + u(-b, b)
+    line = torch.stack((torch.cos(th), torch.sin(th)), 1)
+    side = torch.stack((-torch.sin(th), torch.cos(th)), 1)
+    start = root[:, :2] + u(*dist).unsqueeze(1) * line
+    aim = root[:, :2] + kick_spot * line + u(-aim_noise, aim_noise).unsqueeze(1) * side
+    travel = aim - start
+    s = travel.norm(dim=1).clamp(min=1e-3)
+
+    fr = env.sim.model.geom_friction
+    gid = ball.indexing.geom_ids[0]
+    mu = fr[env_ids, gid, 2] if fr.dim() == 3 else fr[gid, 2].expand(n)
+    v0 = pass_launch_speed(mu, s, u(*arrive_speed))
+    v = (travel / s.unsqueeze(1)) * v0.unsqueeze(1)
+
+    pose = torch.zeros(n, 7, device=dev)
+    pose[:, :2] = start
+    pose[:, 2] = env.scene.terrain.env_origins[env_ids, 2] + ball_radius
+    pose[:, 3] = 1.0
+    vel = torch.zeros(n, 6, device=dev)
+    vel[:, :2] = v
+    vel[:, 3], vel[:, 4] = -v[:, 1] / ball_radius, v[:, 0] / ball_radius  # ω = ẑ × v / r: rolling, not sliding
+    ball.write_root_link_pose_to_sim(pose, env_ids)
+    ball.write_root_link_velocity_to_sim(vel, env_ids)
+
+    st = _pass_state(env)
+    t = math.radians(target_noise_deg)
+    st["target_w"][env_ids] = wrap_to_pi(th + u(-t, t))
+    st["armed"][env_ids] = False
+    st["done"][env_ids] = False
+
+
+def pass_return(
+    env: ManagerBasedRlEnv,
+    std_deg: float = 15.0,
+    speed: float = 1.0,
+    arm_radius: float = 0.25,
+    exit_radius: float = 0.35,
+    asset_name: str = "ball",
+) -> torch.Tensor:
+    """ONE-SHOT pass payout: exp(-err²/std²) · clamp(v/speed, 0, 1), paid on the single step the ball first leaves
+    ``exit_radius`` after having been within ``arm_radius`` of the robot (received, then sent; no contact sensor).
+    err = angle of the ball velocity off the partner bearing, v = ball speed along it.
+
+    Nothing more for the rest of the episode: dribbling to the partner, slow pushes and re-kicks pay nothing (no
+    jackpot), and a ball that rolls past untouched leaves backwards (err ≈ 180° → 0). Every reward is × dt, so
+    the cfg weight is payout / dt.
+    """
+    st = _pass_state(env)
+    dist = dribble_ball_pos_yaw(env, asset_name).norm(dim=1)
+    st["armed"] |= dist < arm_radius
+    fire = st["armed"] & ~st["done"] & (dist > exit_radius)
+    st["done"] |= fire
+    vel = env.scene[asset_name].data.root_link_lin_vel_w[:, :2]
+    c, s = torch.cos(st["target_w"]), torch.sin(st["target_w"])
+    along, across = vel[:, 0] * c + vel[:, 1] * s, -vel[:, 0] * s + vel[:, 1] * c
+    err = torch.atan2(across, along)
+    pay = torch.exp(-err.square() / math.radians(std_deg) ** 2) * (along / speed).clamp(0.0, 1.0)
+    return torch.nan_to_num(torch.where(fire, pay, torch.zeros_like(pay)), nan=0.0)
+
+
+def pass_critic_obs(env: ManagerBasedRlEnv, asset_name: str = "ball") -> torch.Tensor:
+    """CRITIC 6D (body slot): true ball velocity [vx, vy] in the yaw frame, armed, done, 0, 0."""
+    st = _pass_state(env)
+    out = torch.zeros(env.num_envs, 6, device=env.device)
+    out[:, :2] = _yaw_rotate_into_robot(env, env.scene[asset_name].data.root_link_lin_vel_w[:, :2])
+    out[:, 2] = st["armed"].float()
+    out[:, 3] = st["done"].float()
+    return torch.nan_to_num(out, nan=0.0)
+
+
+def pass_spawn_curriculum(env: ManagerBasedRlEnv, env_ids, event_name: str = "reset_pass_ball",
+                          stages: list | None = None) -> torch.Tensor:
+    """Step-staged reset_pass_ball params: [{"step": env_steps, <param>: value, ...}]. Mutates the live term cfg."""
+    params = env.event_manager.get_term_cfg(event_name).params
+    for st in stages or []:
+        if env.common_step_counter >= st["step"]:
+            params.update({k: v for k, v in st.items() if k != "step"})
+    return torch.tensor([params["bearing_deg"]])
+
+
+class PassCommand(VelocityCommandCommandOnly):
+    """Pass twist slot: (0, 0, clip(wrap(partner bearing − heading), ±heading_clip)) = "stand, face the passer".
+
+    The walker reads slot 2 as a turn rate, so it turns toward the partner and slows as it lines up. The bearing
+    comes from reset_pass_ball (reset events run before the command reset). Held for the whole episode.
+    """
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        super()._resample_command(env_ids)
+        self._update_command()
+
+    def _update_command(self) -> None:
+        err = wrap_to_pi(_pass_state(self._env)["target_w"] - self.robot.data.heading_w)
+        self.is_standing_env[:] = False
+        self.vel_command_b[:] = 0.0
+        self.vel_command_b[:, 2] = err.clamp(-self.cfg.heading_clip, self.cfg.heading_clip)
+
+    def _update_metrics(self) -> None:
+        pass
+
+
+@_dataclass(kw_only=True)
+class PassCommandCfg(VelocityCommandCommandOnlyCfg):
+    heading_clip: float = 1.0  # rad (walk normalizer std in that slot ~0.5)
+
+    def build(self, env: ManagerBasedRlEnv) -> "PassCommand":
+        return PassCommand(self, env)
+
+
 # --------------------------------------------------------------------------- #
 # Tâche SPIN — rotation rapide sur place sur rollers                            #
 # --------------------------------------------------------------------------- #
