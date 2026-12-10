@@ -110,7 +110,7 @@ uv sync --no-progress || {
 }
 
 if [ -n "${MICRODUCK_JOB_CMD:-}" ]; then
-    # Non-training job (e.g. scripts/eval_fixed_worlds.py) on the same GPU image.
+    # Non-training job (e.g. an eval script) on the same GPU image.
     echo "[bootstrap] running MICRODUCK_JOB_CMD: $MICRODUCK_JOB_CMD"
     exec bash -c "$MICRODUCK_JOB_CMD"
 fi

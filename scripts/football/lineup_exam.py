@@ -1,6 +1,6 @@
 """Line-up + kick exam: scripted approach on the walker, then hand over to the (blind) kick policy.
 
-  uv run scripts/lineup_exam.py <walk.pt> <kick_right.pt> [aim_deg] [--see] [--detector]   # --see: BallKickSee policy
+  uv run scripts/football/lineup_exam.py <walk.pt> <kick_right.pt> [aim_deg] [--see] [--detector]   # --see: BallKickSee policy
 
 Each robot gets a ball at a random spot 0.4-1.0 m away (any bearing) and a random target direction.
 Phase 1 (walker, <= 25 s): a scripted controller walks around the ball (orbit at R_ORBIT, never through

@@ -1,4 +1,4 @@
-"""scripts/ball_detector.py + camera_view.py geometry: the re-aimed head camera looks along the head_camera site,
+"""scripts/football/ball_detector.py + camera_view.py geometry: the re-aimed head camera looks along the head_camera site,
 and pixel → ray → ball plane inverts project(); the colour blob finder ignores a small distractor. CPU, no rendering."""
 import sys
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "football"))
 import ball_detector as bd  # noqa: E402
 import camera_view as cv  # noqa: E402
 from mjlab_microduck.robot.microduck_constants import get_standup_spec  # noqa: E402

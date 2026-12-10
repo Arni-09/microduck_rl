@@ -1,10 +1,10 @@
 """Exam for the one-shot skills: kick and get-up (CPU, headless, niced).
 
-  uv run scripts/episodic_exam.py kick <ckpt.pt> right|left
-  uv run scripts/episodic_exam.py kick-see <ckpt.pt>          # BallKickSee (right foot, sees the ball offset)
-  uv run scripts/episodic_exam.py kick-aim <ckpt.pt> [--walk]  # BallKickAim rows (ball error + aim); --walk: every
+  uv run scripts/football/episodic_exam.py kick <ckpt.pt> right|left
+  uv run scripts/football/episodic_exam.py kick-see <ckpt.pt>          # BallKickSee (right foot, sees the ball offset)
+  uv run scripts/football/episodic_exam.py kick-aim <ckpt.pt> [--walk]  # BallKickAim rows (ball error + aim); --walk: every
                                                                # robot starts from a recorded walker handover state
-  uv run scripts/episodic_exam.py getup <ckpt.pt>
+  uv run scripts/football/episodic_exam.py getup <ckpt.pt>
 
 kick:  the ball is placed off its trained spot by a fixed error per row (the line-up error a scripted
        approach would leave). Per row: ball travel, direction error vs the robot's heading, falls.

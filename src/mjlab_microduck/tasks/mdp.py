@@ -6132,7 +6132,7 @@ def _quat_from_rpy(roll, pitch, yaw):
 def robot_state_for_bank(env: ManagerBasedRlEnv, env_ids: torch.Tensor, asset_name: str = "robot") -> torch.Tensor:
     """(n, 37) yaw-free robot state (STATE_BANK_FIELDS) of ``env_ids``, read from qpos/qvel.
 
-    Recorded by ``scripts/lineup_exam.py`` (RECORD_HANDOVER) at the moment the walker hands over to the kick;
+    Recorded by ``scripts/football/lineup_exam.py`` (RECORD_HANDOVER) at the moment the walker hands over to the kick;
     replayed by ``reset_robot_from_state_bank``. Assumes the robot is the first entity (free joint at qpos 0:7).
     """
     robot: Entity = env.scene[asset_name]

@@ -1,7 +1,7 @@
 """Two robots passing a ball back and forth: walker (receive / line up / walk home) + kick-see, scripted pass logic.
 
-    .venv/bin/python scripts/pass_rally.py <walk.pt> <kick_see.pt> [--dist 1.0] [--pairs 16] [--secs 120] [--aim -7]
-    uv run mjpython scripts/pass_rally.py <walk.pt> <kick_see.pt> --dist 1.5 --view      # watch one pair live
+    .venv/bin/python scripts/football/pass_rally.py <walk.pt> <kick_see.pt> [--dist 1.0] [--pairs 16] [--secs 120] [--aim -7]
+    uv run mjpython scripts/football/pass_rally.py <walk.pt> <kick_see.pt> --dist 1.5 --view      # watch one pair live
 
 Each pair = TWO mjlab envs, one robot each; the ball is handed between them when it crosses the midline (exact
 position, velocity and spin; both envs share the pair's floor friction). Robots stay ~1 m apart and never touch, so

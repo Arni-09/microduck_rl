@@ -1,6 +1,6 @@
 """Direction exam for Mjlab-DribbleDir: "move the ball toward world direction X at 0.2 m/s".
 
-  .venv-metal/bin/python scripts/dribble_dir_exam.py <ckpt.pt> [<ckpt.pt> ...]    # EXAM_REPS / EXAM_SEED as skill_exam
+  .venv-metal/bin/python scripts/football/dribble_dir_exam.py <ckpt.pt> [<ckpt.pt> ...]    # EXAM_REPS / EXAM_SEED as skill_exam
 
 Each row = one target direction relative to where the robot faces at the start (0° = straight ahead, 180° = behind),
 EXAM_REPS robots, 15 s, no pushes. Per row:

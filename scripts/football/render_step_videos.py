@@ -1,6 +1,6 @@
 """Render one showcase mp4 per training step: scripted commands + a HUD of asked vs actual motion.
 
-  uv run scripts/render_step_videos.py [step-id ...]     # default: every clip in CLIPS
+  uv run scripts/football/render_step_videos.py [step-id ...]     # default: every clip in CLIPS
 
 Writes OUT/<step-id>.mp4 (H.264, yuv420p, faststart, 960x540, 50 fps). One robot, no shoves,
 tracking camera that slowly follows the robot's heading (3/4 front view).
@@ -37,7 +37,7 @@ from mjlab.envs import ManagerBasedRlEnv
 from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT.parent / "renders"  # then copied into folio src/private/microduck/videos/
 W, H = 960, 540
 THROTTLE_TASKS = {"Mjlab-Velocity-Flat-MicroDuck-Rollers", "Mjlab-Velocity-Swizzle-MicroDuck"}

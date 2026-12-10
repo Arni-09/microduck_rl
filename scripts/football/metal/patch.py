@@ -1,6 +1,6 @@
 """Port DavidDobas's mjlab/mujoco_warp Metal patches onto mjlab 1.3.0 + mujoco_warp 3.8.1 (idempotent).
 
-  .venv-metal/bin/python scripts/metal/patch.py   # done by scripts/metal/setup.sh
+  .venv-metal/bin/python scripts/football/metal/patch.py   # done by scripts/football/metal/setup.sh
 """
 from pathlib import Path
 

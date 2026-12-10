@@ -1,6 +1,6 @@
 """Pass exam: per checkpoint and stage, how many rolled passes come back toward the passer.
 
-    .venv-metal/bin/python scripts/pass_exam.py <ckpt.pt> [<ckpt.pt> ...]      (EXAM_SEED, EXAM_REPS, default 0 / 64)
+    .venv-metal/bin/python scripts/football/pass_exam.py <ckpt.pt> [<ckpt.pt> ...]      (EXAM_SEED, EXAM_REPS, default 0 / 64)
 
 Rows = PASS_STAGES (±20° / ±45° / ±90°) + a dead-centre row (bearing 0, no aim noise: mirror-loss hesitation check).
 Per row: returned (pass paid: ball left 0.35 m after coming within 0.25 m, moving toward the passer), within 20° of the

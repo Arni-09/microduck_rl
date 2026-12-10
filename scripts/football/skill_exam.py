@@ -1,13 +1,13 @@
 """Skill exam: give every robot a fixed command, run one 19 s episode, measure what it does.
 
-  uv run scripts/skill_exam.py <ckpt.pt> [<ckpt.pt> ...] <skill>   # skill: walk | dribble | dribble2  (CPU, headless)
+  uv run scripts/football/skill_exam.py <ckpt.pt> [<ckpt.pt> ...] <skill>   # skill: walk | dribble | dribble2  (CPU, headless)
 
 Each row = one command, 8 robots. A row passes when the robots move at the asked speed and
 turn rate (after a 2 s start), nobody falls and (dribble) the ball stays with them.
 The skill passes when every row passes. Pushes are off: this grades the skill, not robustness.
 
 Pass several checkpoints in one call rather than running calls in parallel. On the Metal venv
-(scripts/metal/setup.sh) all checkpoints share ONE simulation, each policy driving its own slice of
+(scripts/football/metal/setup.sh) all checkpoints share ONE simulation, each policy driving its own slice of
 robots, so the GPU's fixed per-step cost is paid once. On CPU (Warp's backend is single-threaded)
 rows are split across processes (≤ EXAM_WORKERS, default 4). Workers run at nice 10.
 """

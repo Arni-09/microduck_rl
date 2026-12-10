@@ -1,6 +1,6 @@
 """Orange-ball colour detector prototype + sim evaluation on the GC2093 head camera (1280x720, fx 695.6).
 
-  .venv/bin/python scripts/ball_detector.py [static|moving|timing|all]     # CPU, niced; default all
+  .venv/bin/python scripts/football/ball_detector.py [static|moving|timing|all]     # CPU, niced; default all
 
 Detector (detect + locate): orange HSV threshold → largest 8-connected blob ≥ MIN_AREA → centre direction
 (cone fit to the blob's silhouette, see detect) →

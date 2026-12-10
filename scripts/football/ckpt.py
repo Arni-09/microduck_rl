@@ -1,8 +1,8 @@
 """Get a run's checkpoint from the HF Hub into ckpts/<run>/model_<N>.pt and print its path.
 
-  uv run scripts/ckpt.py <run>            # latest checkpoint, e.g. swizzle-seed1-c2
-  uv run scripts/ckpt.py <run> <N>        # a specific iteration (nearest saved one if not exact)
-  uv run scripts/ckpt.py <run> --list     # iterations available on the Hub
+  uv run scripts/football/ckpt.py <run>            # latest checkpoint, e.g. swizzle-seed1-c2
+  uv run scripts/football/ckpt.py <run> <N>        # a specific iteration (nearest saved one if not exact)
+  uv run scripts/football/ckpt.py <run> --list     # iterations available on the Hub
 
 <run> = the HF repo name under equilibre-laboratories (the "Runs" box on the tracker).
 Already in ckpts/? Nothing is downloaded.
@@ -14,7 +14,7 @@ from pathlib import Path
 from huggingface_hub import hf_hub_download, list_repo_files
 
 NS = "equilibre-laboratories"
-CKPTS = Path(__file__).resolve().parents[1] / "ckpts"
+CKPTS = Path(__file__).resolve().parents[2] / "ckpts"
 
 
 def fetch(run: str, it: int | None = None) -> Path:

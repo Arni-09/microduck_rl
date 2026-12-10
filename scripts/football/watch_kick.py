@@ -1,6 +1,6 @@
 """Watch a kick policy in the browser (viser): works over SSH, nothing is rendered on this machine.
 
-  uv run scripts/watch_kick.py <ckpt.pt> [--aim DEG | --aim random] [--walk] [--envs N] [--task TASK] [--port 8080]
+  uv run scripts/football/watch_kick.py <ckpt.pt> [--aim DEG | --aim random] [--walk] [--envs N] [--task TASK] [--port 8080]
 
 Then on your laptop:  ssh -L 8080:localhost:8080 <this machine>   and open http://localhost:8080
 

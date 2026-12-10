@@ -303,7 +303,7 @@ MicroduckDribble4RlCfg = dataclasses.replace(
 
 # ── Dribble with a free head on the GC2093 (2026-11-26) ──────────────────────
 # The camera the robots ship with is the GC2093 (beta/face board V1.0): upright, fx 695.6 px @1280×720
-# (Pollen, provisional) → 85.2° × 54.7°. scripts/camera_view.py: no fixed head pose keeps a ball in view
+# (Pollen, provisional) → 85.2° × 54.7°. scripts/football/camera_view.py: no fixed head pose keeps a ball in view
 # from 8 cm to 1 m, so the head target is dropped entirely: the policy aims the head itself.
 #   - head_pose_tracking / head_pose_bias removed (the head is 280 g, ~38% of the robot: freeing it also
 #     changes balance — watch the walk/turn rows).

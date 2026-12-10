@@ -1,6 +1,6 @@
 """What the head camera sees of the floor, from the real head_camera pose in sim (pinhole rays, not trig).
 
-  .venv/bin/python scripts/camera_view.py [walk.pt]     # default ckpts/walk-38250/model_38250.pt (CPU, niced)
+  .venv/bin/python scripts/football/camera_view.py [walk.pt]     # default ckpts/walk-38250/model_38250.pt (CPU, niced)
 
 The walker stands at zero command (3 s) with the head commanded to HOME, then to HEAD_LOOK_DOWN; at each
 settled pose the floor footprint and ball visibility are measured for both camera models. Then a
@@ -18,7 +18,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 BALL_R = 0.035
 # name: (width, height, vertical FOV deg). GC2093: fx 695.6 px @ 1280x720 (Pollen mediad, provisional),
 # upright → hFOV 85.2°, vFOV 54.7°. IMX219 (alpha): 62° long axis turned vertical → 9:16 portrait, ~37° wide.

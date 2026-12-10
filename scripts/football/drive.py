@@ -1,7 +1,7 @@
 """Drive a skating policy yourself: arrow keys instead of random commands.
 
-  uv run mjpython scripts/drive.py ckpts/<run>/model_<N>.pt TASK   # TASK must match the run (wrong task = it falls)
-  (get one first: uv run scripts/ckpt.py <run> [N])
+  uv run mjpython scripts/football/drive.py ckpts/<run>/model_<N>.pt TASK   # TASK must match the run (wrong task = it falls)
+  (get one first: uv run scripts/football/ckpt.py <run> [N])
 
   UP / DOWN     throttle ±0.1   (0 = coast, + = push, - = brake / go backwards)
   LEFT / RIGHT  turn the target heading 15° per press (blue arrow = where it should go);

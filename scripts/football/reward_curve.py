@@ -1,6 +1,6 @@
 """Reward-curve verdict: is training still improving, flat, or getting worse? (wandb, no GPU)
 
-  uv run scripts/reward_curve.py <run> [<run-c2> ...] [--window 100] [--png out.png]
+  uv run scripts/football/reward_curve.py <run> [<run-c2> ...] [--window 100] [--png out.png]
 
 <run> = substring of the wandb display name; pass a run and its continuations in order and they are
 read as one curve (each keeps its own iteration numbers). Read this next to the skill exam, never
