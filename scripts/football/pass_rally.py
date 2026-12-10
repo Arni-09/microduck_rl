@@ -21,6 +21,7 @@ import os
 
 import torch
 
+from exam_device import DEV, use_exam_device  # first: EXAM_DEVICE=cuda pins the process to GPU0
 from mjlab_microduck import layout
 
 LANE, STALL_S, MIN_GAP = 1.0, 30.0, 0.5
@@ -93,23 +94,23 @@ def main(a):
         from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import AIM_GAIN, SEE_OBS_SCALE
         cfg.observations["actor"].terms["head_command"] = ObservationTermCfg(
             func=mdp.kick_aim_obs, scale=SEE_OBS_SCALE, params={"aim_gain": AIM_GAIN})
-    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu"))
+    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device=DEV))
     walk, kick = [
-        (lambda r: (r.load(c, load_cfg={"actor": True}, strict=False, map_location="cpu"), r.get_inference_policy(device="cpu"))[1])(
-            load_runner_cls("Mjlab-BallKick-Flat-MicroDuck")(env, asdict(load_rl_cfg(t)), device="cpu"))
+        (lambda r: (r.load(c, load_cfg={"actor": True}, strict=False, map_location=DEV), r.get_inference_policy(device=DEV))[1])(
+            load_runner_cls("Mjlab-BallKick-Flat-MicroDuck")(env, asdict(load_rl_cfg(t)), device=DEV))
         for c, t in ((a.walk, "Mjlab-Velocity-Flat-MicroDuck"), (a.kick, "Mjlab-BallKickSee-Flat-MicroDuck"))]
     getup = None
     if a.getup:  # get-up policy for kicks that end in a stuck kneeling lean
-        r = load_runner_cls("Mjlab-BallKick-Flat-MicroDuck")(env, asdict(load_rl_cfg("Mjlab-StandUp-Flat-MicroDuck")), device="cpu")
-        r.load(a.getup, load_cfg={"actor": True}, strict=False, map_location="cpu")
-        getup = r.get_inference_policy(device="cpu")
+        r = load_runner_cls("Mjlab-BallKick-Flat-MicroDuck")(env, asdict(load_rl_cfg("Mjlab-StandUp-Flat-MicroDuck")), device=DEV)
+        r.load(a.getup, load_cfg={"actor": True}, strict=False, map_location=DEV)
+        getup = r.get_inference_policy(device=DEV)
     u = env.unwrapped
     robot, ball, tm = u.scene["robot"], u.scene["ball"], u.termination_manager
     print("fell_over:", tm.get_term_cfg("fell_over"))
     twist = u.command_manager.get_term("twist")
     twist.cfg.resampling_time_range = (1e9, 1e9)
-    g = torch.Generator().manual_seed(a.seed)
-    mu = torch.empty(K).uniform_(mdp.PASS_ROLL_MU[0], mdp.PASS_ROLL_MU[-1], generator=g).repeat(2)
+    g = torch.Generator().manual_seed(a.seed)  # CPU stream on every EXAM_DEVICE: the same floor frictions on CPU and GPU
+    mu = torch.empty(K, device="cpu").uniform_(mdp.PASS_ROLL_MU[0], mdp.PASS_ROLL_MU[-1], generator=g).repeat(2).to(DEV)
     u.sim.model.geom_friction[:, ball.indexing.geom_ids[0], 2] = mu
     viewer = show = writer = None
     if a.view or a.record:  # one combined scene: both robots + the live ball, copied from the two envs every frame
@@ -170,14 +171,14 @@ def main(a):
             for ent, env_i in (("a", 0), ("b", K)):
                 shift = (off[env_i] - home[env_i]).tolist()
                 for ea, va, wd, free in maps[ent]:
-                    vd.qpos[va:va + wd] = qpos[env_i, ea:ea + wd].numpy()
+                    vd.qpos[va:va + wd] = qpos[env_i, ea:ea + wd].cpu().numpy()
                     if free:
                         vd.qpos[va] += shift[0]
                         vd.qpos[va + 1] += shift[1]
             live = 0 if bool(owner_is_a[0]) else K
             shift = (off[live] - home[live]).tolist()
             for ea, va, wd, free in maps["ball"]:
-                vd.qpos[va:va + wd] = qpos[live, ea:ea + wd].numpy()
+                vd.qpos[va:va + wd] = qpos[live, ea:ea + wd].cpu().numpy()
                 if free:
                     vd.qpos[va] += shift[0]
                     vd.qpos[va + 1] += shift[1]
@@ -456,6 +457,7 @@ def main(a):
 if __name__ == "__main__":
     os.nice(10)
     torch.set_num_threads(4)
+    use_exam_device()
     ap = argparse.ArgumentParser()
     ap.add_argument("walk")
     ap.add_argument("kick")

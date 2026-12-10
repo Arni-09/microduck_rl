@@ -24,6 +24,8 @@ import math
 import os
 import sys
 
+from exam_device import DEV, use_exam_device  # noqa: E402  first: EXAM_DEVICE=cuda pins the process to GPU0
+
 N = int(os.environ.get("LINEUP_N", 64))
 SEED = int(os.environ.get("LINEUP_SEED", 0))
 RECORD = os.environ.get("RECORD_HANDOVER")
@@ -53,10 +55,10 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False, pass_deg=None
     from mjlab_microduck.tasks import mdp
     from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import make_microduck_ball_kick_env_cfg
 
-    g = torch.Generator().manual_seed(SEED)
-    dist = 0.4 + 0.6 * torch.rand(N, generator=g)
-    bearing = (torch.rand(N, generator=g) * 2 - 1) * math.pi
-    target = (torch.rand(N, generator=g) * 2 - 1) * math.pi  # world-frame target direction
+    g = torch.Generator().manual_seed(SEED)  # CPU stream on every EXAM_DEVICE: the same placements on CPU and GPU
+    dist = 0.4 + 0.6 * torch.rand(N, generator=g, device="cpu")
+    bearing = (torch.rand(N, generator=g, device="cpu") * 2 - 1) * math.pi
+    target = ((torch.rand(N, generator=g, device="cpu") * 2 - 1) * math.pi).to(DEV)  # world-frame target direction
     aim = target + math.radians(aim_deg)
 
     from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import SEE_NOMINAL, make_microduck_ball_kick_see_env_cfg
@@ -91,12 +93,12 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False, pass_deg=None
         cfg.scene.entities["ball"] = dataclasses.replace(MICRODUCK_BALL_CFG, spec_fn=_rolling_ball_spec)
         cfg.events["reset_ball"].func = mdp.reset_pass_ball
         cfg.events["reset_ball"].params = {"dist": (0.4, 1.0), "bearing_deg": pass_deg, "arrive_speed": (0.0, 0.2)}
-    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu"))
+    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device=DEV))
     pols = []
     for ckpt, task in ((walk_ckpt, "Mjlab-Velocity-Flat-MicroDuck"), (kick_ckpt, kick_task)):
-        r = load_runner_cls("Mjlab-BallKick-Flat-MicroDuck")(env, asdict(load_rl_cfg(task)), device="cpu")
-        r.load(ckpt, load_cfg={"actor": True}, strict=False, map_location="cpu")
-        pols.append(r.get_inference_policy(device="cpu"))
+        r = load_runner_cls("Mjlab-BallKick-Flat-MicroDuck")(env, asdict(load_rl_cfg(task)), device=DEV)
+        r.load(ckpt, load_cfg={"actor": True}, strict=False, map_location=DEV)
+        pols.append(r.get_inference_policy(device=DEV))
     walk, kick = pols
     u = env.unwrapped
     robot, ball, tm = u.scene["robot"], u.scene["ball"], u.termination_manager
@@ -105,7 +107,7 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False, pass_deg=None
     if pass_deg is not None:  # rolling friction per robot (read by reset_pass_ball), then re-roll the passes
         fr, gid = u.sim.model.geom_friction, ball.indexing.geom_ids[0]
         assert fr.dim() == 3, "geom_friction not per-env"
-        fr[:, gid, 2] = torch.empty(N).uniform_(mdp.PASS_ROLL_MU[0], mdp.PASS_ROLL_MU[-1], generator=g)
+        fr[:, gid, 2] = torch.empty(N, device="cpu").uniform_(mdp.PASS_ROLL_MU[0], mdp.PASS_ROLL_MU[-1], generator=g).to(DEV)
     u.reset(seed=SEED)
     if pass_deg is not None:
         target = mdp._pass_state(u)["target_w"].clone()
@@ -310,6 +312,7 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False, pass_deg=None
 
 if __name__ == "__main__":
     os.nice(10)
+    use_exam_device()
     import torch
     torch.set_num_threads(4)
     import mjlab_microduck.tasks  # noqa: F401

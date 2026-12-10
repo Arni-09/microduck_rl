@@ -16,6 +16,8 @@ import sys
 from concurrent.futures import ProcessPoolExecutor
 from importlib.util import find_spec
 
+from exam_device import DEV, use_exam_device  # first: EXAM_DEVICE=cuda pins the process to GPU0
+
 # Pass marks
 SPEED_TOL = float(os.environ.get("EXAM_SPEED_TOL", 0.05))  # m/s, mean forward speed vs asked (WalkSpeed card: 0.02)
 TURN_TOL = 0.15      # rad/s, mean turn rate vs asked
@@ -55,6 +57,7 @@ def run(ckpts, skill, a, b):
 
     import torch
 
+    use_exam_device()
     import mjlab_microduck.tasks  # noqa: F401
     from mjlab.envs import ManagerBasedRlEnv
     from mjlab.rl import RslRlVecEnvWrapper
@@ -75,12 +78,12 @@ def run(ckpts, skill, a, b):
     tw = cfg.commands["twist"]
     tw.resampling_time_range, tw.rel_standing_envs = (1e9, 1e9), 0.0
     cfg.curriculum.pop("standing_envs", None)
-    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu"))
+    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device=DEV))
     policies = []
     for c in ckpts:  # one runner per checkpoint: each policy keeps its own weights + obs normalizer
-        runner = load_runner_cls(task)(env, asdict(load_rl_cfg(task)), device="cpu")
-        runner.load(c, load_cfg={"actor": True}, strict=True, map_location="cpu")
-        policies.append(runner.get_inference_policy(device="cpu"))
+        runner = load_runner_cls(task)(env, asdict(load_rl_cfg(task)), device=DEV)
+        runner.load(c, load_cfg={"actor": True}, strict=True, map_location=DEV)
+        policies.append(runner.get_inference_policy(device=DEV))
     slices = [slice(i * per, (i + 1) * per) for i in range(len(ckpts))]
     u = env.unwrapped
     robot, twist, tm = u.scene["robot"], u.command_manager.get_term("twist"), u.termination_manager
@@ -167,8 +170,8 @@ def report(ckpt, skill, res):
 if __name__ == "__main__":
     *ckpts, skill = sys.argv[1:]
     nrows = len(SKILLS[skill][1])
-    if find_spec("warp_metal") and os.environ.get("MJLAB_SIM_DEVICE", "") in ("", "metal:0"):
-        with ProcessPoolExecutor(1) as pool:  # GPU: everything in one sim (subprocess = quiet + niced)
+    if DEV != "cpu" or find_spec("warp_metal") and os.environ.get("MJLAB_SIM_DEVICE", "") in ("", "metal:0"):
+        with ProcessPoolExecutor(1) as pool:  # GPU (EXAM_DEVICE=cuda / Metal): everything in one sim (subprocess = quiet + niced)
             for c, res in zip(ckpts, pool.submit(run, ckpts, skill, 0, nrows).result()):
                 report(c, skill, res)
         sys.exit()

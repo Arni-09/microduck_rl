@@ -11,6 +11,8 @@ import os
 import sys
 from dataclasses import asdict
 
+from exam_device import DEV, use_exam_device  # first: EXAM_DEVICE=cuda pins the process to GPU0
+
 import torch
 
 import mjlab_microduck.tasks  # noqa: F401
@@ -27,18 +29,19 @@ ROWS.append(("centre", {**ROWS[0][1], "bearing_deg": 0.0, "aim_noise": 0.0}))
 
 
 def main(ckpts):
+    use_exam_device()
     torch.manual_seed(int(os.environ.get("EXAM_SEED", 0)))
     N = REPS * len(ckpts)
     cfg = load_env_cfg(T, play=True)
     cfg.scene.num_envs, cfg.sim.njmax = N, 150
     cfg.events.pop("push_robot")
-    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu"))
+    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device=DEV))
     u = env.unwrapped
     pols = []
     for c in ckpts:
-        runner = load_runner_cls(T)(env, asdict(load_rl_cfg(T)), device="cpu")
-        runner.load(c, load_cfg={"actor": True}, strict=True, map_location="cpu")
-        pols.append(runner.get_inference_policy(device="cpu"))
+        runner = load_runner_cls(T)(env, asdict(load_rl_cfg(T)), device=DEV)
+        runner.load(c, load_cfg={"actor": True}, strict=True, map_location=DEV)
+        pols.append(runner.get_inference_policy(device=DEV))
     robot, ball = u.scene["robot"], u.scene["ball"]
     ev = u.event_manager.get_term_cfg("reset_pass_ball").params
     for name, params in ROWS:

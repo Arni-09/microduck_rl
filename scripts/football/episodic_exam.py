@@ -17,6 +17,8 @@ import math
 import os
 import sys
 
+from exam_device import DEV, use_exam_device  # first: EXAM_DEVICE=cuda pins the process to GPU0
+
 REPS = 16
 KICK_ROWS = [(0.0, 0.0), (0.015, 0.0), (-0.015, 0.0), (0.0, 0.015), (0.0, -0.015),
              (0.0, 0.03), (0.0, -0.03), (0.03, 0.0)]  # ball error (forward, left) in metres
@@ -36,15 +38,15 @@ def make_env(cfg, n):
     cfg.events.pop("push_robot", None)
     for k in [k for k, c in cfg.curriculum.items() if (c.params or {}).get("event_name") == "push_robot"]:
         del cfg.curriculum[k]
-    return RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu"))
+    return RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device=DEV))
 
 
 def load_policy(env, task, ckpt):
     from dataclasses import asdict
     from mjlab.tasks.registry import load_rl_cfg, load_runner_cls
-    runner = load_runner_cls(task)(env, asdict(load_rl_cfg(task)), device="cpu")
-    runner.load(ckpt, load_cfg={"actor": True}, strict=True, map_location="cpu")
-    return runner.get_inference_policy(device="cpu")
+    runner = load_runner_cls(task)(env, asdict(load_rl_cfg(task)), device=DEV)
+    runner.load(ckpt, load_cfg={"actor": True}, strict=True, map_location=DEV)
+    return runner.get_inference_policy(device=DEV)
 
 
 def kick(ckpt, foot, see=False, aim=False, walk=False):
@@ -160,6 +162,7 @@ def getup(ckpt):
 
 if __name__ == "__main__":
     os.nice(10)
+    use_exam_device()
     import torch
     torch.set_num_threads(4)
     import mjlab_microduck.tasks  # noqa: F401

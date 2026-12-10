@@ -15,6 +15,8 @@ import math
 import os
 import sys
 
+from exam_device import DEV, use_exam_device  # first: EXAM_DEVICE=cuda pins the process to GPU0
+
 REPS = int(os.environ.get("EXAM_REPS", 16))
 SEED = int(os.environ.get("EXAM_SEED", 0))
 TASK = "Mjlab-DribbleDir-Flat-MicroDuck"
@@ -29,6 +31,7 @@ def main(ckpts):
 
     import torch
 
+    use_exam_device()
     import mjlab_microduck.tasks  # noqa: F401
     from mjlab.envs import ManagerBasedRlEnv
     from mjlab.rl import RslRlVecEnvWrapper
@@ -48,12 +51,12 @@ def main(ckpts):
     tw = cfg.commands["twist"]
     tw.resampling_time_range, tw.rel_standing_envs = (1e9, 1e9), 0.0
     cfg.curriculum.pop("standing_envs", None)
-    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu"))
+    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device=DEV))
     policies = []
     for c in ckpts:
-        runner = load_runner_cls(TASK)(env, asdict(load_rl_cfg(TASK)), device="cpu")
-        runner.load(c, load_cfg={"actor": True}, strict=True, map_location="cpu")
-        policies.append(runner.get_inference_policy(device="cpu"))
+        runner = load_runner_cls(TASK)(env, asdict(load_rl_cfg(TASK)), device=DEV)
+        runner.load(c, load_cfg={"actor": True}, strict=True, map_location=DEV)
+        policies.append(runner.get_inference_policy(device=DEV))
     slices = [slice(i * per, (i + 1) * per) for i in range(len(ckpts))]
     u = env.unwrapped
     robot, ball, tm = u.scene["robot"], u.scene["ball"], u.termination_manager
