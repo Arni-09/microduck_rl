@@ -185,17 +185,28 @@ try:
         assert a_idx == _layout.legacy_obs_index(), "actor obs terms do not follow layout.py"
         c_dim, c_idx = _groups_map(list(self.alg.critic.obs_groups))
         c_old = ck["critic_state_dict"]["mlp.0.weight"].shape[1]
-        if len(c_idx) != c_old:
+        load_cfg = kwargs.get("load_cfg", args[0] if args else None)
+        # Actor-only loads (e.g. pass_rally loading a walker into a kick env) never touch the critic:
+        # a foreign critic layout is fine there, so drop critic + optimizer instead of refusing.
+        actor_only = load_cfg is not None and not load_cfg.get("critic", False) \
+            and not load_cfg.get("optimizer", False)
+        if len(c_idx) != c_old and not actor_only:
             raise ValueError(f"legacy critic has {c_old} inputs, the mouth-less mapping of this env's critic gives "
                              f"{len(c_idx)}: the critic obs terms changed beyond the mouth")
         out_idx = _layout.legacy_action_index()
         new = dict(ck)
         new["actor_state_dict"] = _lc.extend_state_dict(ck["actor_state_dict"], a_dim, a_idx, _layout.ACTION_LEN, out_idx)
-        new["critic_state_dict"] = _lc.extend_state_dict(ck["critic_state_dict"], c_dim, c_idx)
         ea = _lc.verify_extension(ck["actor_state_dict"], new["actor_state_dict"], a_idx, out_idx)
-        ec = _lc.verify_extension(ck["critic_state_dict"], new["critic_state_dict"], c_idx, None)
+        if len(c_idx) != c_old:  # actor-only load with a foreign critic: not extended, not loaded
+            new.pop("critic_state_dict", None)
+            new.pop("optimizer_state_dict", None)
+            ec, c_note = 0.0, f"{c_old} foreign, not loaded"
+        else:
+            new["critic_state_dict"] = _lc.extend_state_dict(ck["critic_state_dict"], c_dim, c_idx)
+            ec, c_note = _lc.verify_extension(ck["critic_state_dict"], new["critic_state_dict"], c_idx, None), \
+                f"{c_old}->{c_dim}"
         assert ea < 1e-4 and ec < 1e-4, (ea, ec)
-        if "optimizer_state_dict" in ck:
+        if "optimizer_state_dict" in new:
             maps = {
                 tuple(ck["actor_state_dict"]["mlp.0.weight"].shape): lambda t: _lc._scatter_cols(t, a_dim, a_idx, 0.0),
                 (_layout.LEGACY_ACTION_LEN, ck["actor_state_dict"]["mlp.6.weight"].shape[1]):
@@ -208,7 +219,7 @@ try:
         tmp = _tempfile.NamedTemporaryFile(suffix="_mouth_extended.pt", delete=False)
         torch.save(new, tmp.name)
         print(f"[mdp] Patch 6: LEGACY checkpoint {path} (61->14) extended to {a_dim}->{_layout.ACTION_LEN} "
-              f"(critic {c_old}->{c_dim}); function-preserving (max diff actor {ea:.1e}, critic {ec:.1e}); "
+              f"(critic {c_note}); function-preserving (max diff actor {ea:.1e}, critic {ec:.1e}); "
               "mouth inputs ignored, mouth action 0 at start")
         return _prev_runner_load(self, tmp.name, *args, **kwargs)
 

@@ -125,7 +125,7 @@ def verify_extension(old: dict, new: dict, in_index: list[int], out_index: list[
     gen = torch.Generator().manual_seed(0)
     w_old = old["mlp.0.weight"].float().cpu()
     in_dim = new["mlp.0.weight"].shape[1]
-    x_new = torch.randn(n, in_dim, generator=gen) * 3.0
+    x_new = torch.randn(n, in_dim, generator=gen, device="cpu") * 3.0  # CPU like gen (also under a cuda default device)
     x_old = x_new[:, in_index]
 
     def pre(sd, x):
@@ -141,5 +141,5 @@ def verify_extension(old: dict, new: dict, in_index: list[int], out_index: list[
             assert torch.equal(v, new[k]), f"{k} changed"
     if out_index is not None:
         for suffix in (".weight", ".bias"):
-            assert torch.equal(new[last + suffix][torch.as_tensor(out_index)], old[last + suffix]), last + suffix
+            assert torch.equal(new[last + suffix][list(out_index)], old[last + suffix]), last + suffix
     return err
