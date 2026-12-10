@@ -9,8 +9,10 @@ import pytest
 import torch
 
 import mjlab_microduck.tasks  # noqa: F401  (registers tasks)
+from mjlab_microduck import layout
 from mjlab_microduck.robot.microduck_constants import (
     SERVO_GEOM_SUFFIX,
+    SERVO_MESH_NAMES,
     get_allcollisions_backlash_spec,
     get_allcollisions_spec,
     get_standup_spec,
@@ -34,12 +36,12 @@ def _geom_names(model):
 def test_allcollisions_servo_geoms_are_named(spec_fn):
     model = spec_fn().compile()
     servo = [n for n in _geom_names(model) if n and n.endswith(SERVO_GEOM_SUFFIX)]
-    # 14 servos; one body carries a 15th xl330 housing mesh in the export.
-    assert len(servo) >= 14
+    # 15 servos (mouth included since 2026-12).
+    assert len(servo) >= 15
     for n in servo:
         g = model.geom(n)
         assert g.contype[0] or g.conaffinity[0], f"{n} is not a collision geom"
-        assert mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MESH, int(g.dataid[0])) == "xl330"
+        assert mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MESH, int(g.dataid[0])) in SERVO_MESH_NAMES
 
 
 def test_allcollisions_matches_groundcontact_kinematics():
@@ -53,10 +55,10 @@ def test_allcollisions_matches_groundcontact_kinematics():
     assert a.ngeom > g.ngeom  # it really is the fuller collision set
 
 
-def test_backlash_twin_has_14_backlash_joints():
+def test_backlash_twin_has_15_backlash_joints():
     m = get_allcollisions_backlash_spec().compile()
     names = [mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_JOINT, i) for i in range(m.njnt)]
-    assert sum(n.startswith("passive_") and n.endswith("_backlash") for n in names) == 14
+    assert sum(n.startswith("passive_") and n.endswith("_backlash") for n in names) == layout.N_JOINTS
 
 
 # ── Cfg ──────────────────────────────────────────────────────────────────────
@@ -120,7 +122,11 @@ def test_warm_start_collapses_inherited_curricula_only():
         pytest.skip("warm start disabled")
     base = make_microduck_velocity_env_cfg()
     cfg = vs.make_microduck_velstand_env_cfg()
+    # body_pose_range is REPLACED by velstand's own body-control ramp (ENABLE_BODY_CONTROL)
+    replaced = {"body_pose_range"} if vs.ENABLE_BODY_CONTROL else set()
     for name, term in base.curriculum.items():
+        if name in replaced:
+            continue
         for key, val in cfg.curriculum[name].params.items():
             if key.endswith("_stages"):
                 assert len(val) == 1 and val[0]["step"] == 0, (name, key)
@@ -171,7 +177,8 @@ class _Asset:
 
     def find_joints(self, pattern):
         n = self.data.joint_vel.shape[1]
-        return list(range(n)), [f"j{i}" for i in range(n)]
+        assert n == layout.N_JOINTS
+        return list(range(n)), list(layout.JOINT_NAMES)
 
 
 class _Env:
@@ -184,8 +191,8 @@ class _Env:
 
 
 def test_servo_stall_penalty_counts_only_pinned_servos():
-    torque = torch.zeros(2, 14)
-    vel = torch.zeros(2, 14)
+    torque = torch.zeros(2, 15)
+    vel = torch.zeros(2, 15)
     torque[0, :3] = 0.9          # env 0: three servos at high torque, not moving → stalled
     torque[1, :3] = 0.9
     vel[1, :3] = 3.0             # env 1: same torque but moving → not stalled
@@ -195,10 +202,10 @@ def test_servo_stall_penalty_counts_only_pinned_servos():
 
 
 def test_servo_acc_spike_penalty_bills_only_above_threshold_and_not_at_reset():
-    vel0 = torch.zeros(2, 14)
-    env = _Env(torch.zeros(2, 14), vel0)
+    vel0 = torch.zeros(2, 15)
+    env = _Env(torch.zeros(2, 15), vel0)
     microduck_mdp.servo_acc_spike_penalty(env, acc_thresh=300.0)  # prime prev
-    vel1 = torch.zeros(2, 14)
+    vel1 = torch.zeros(2, 15)
     vel1[0, 0] = 10.0            # 10 rad/s in 0.02 s → 500 rad/s² → 200 above threshold
     vel1[1, 0] = 10.0
     env.scene["robot"].data.joint_vel = vel1
@@ -270,9 +277,14 @@ class _Sim:
     def __init__(self, n): self.data = _SimData(n)
 
 
+class _FlatScene(dict):
+    def __init__(self, n):
+        super().__init__(robot=object()); self.env_origins = torch.zeros(n, 3)
+
+
 class _SpawnEnv:
     def __init__(self, n):
-        self.num_envs = n; self.device = "cpu"; self.sim = _Sim(n); self.scene = {"robot": object()}
+        self.num_envs = n; self.device = "cpu"; self.sim = _Sim(n); self.scene = _FlatScene(n)
 
 
 def _tilt_and_axes(q):
@@ -329,9 +341,15 @@ def test_runner_cfg_uses_expert_bc():
     if vs.ENABLE_EXPERT_BC:
         assert alg.bc_cfg["coef"] > 0
         assert alg.bc_cfg["gate_tilt_deg"] <= vs.REWARD_GATE_TILT_DEG
-        assert tuple(alg.bc_cfg["gravity_slice"]) == (3, 6)
-        assert tuple(alg.bc_cfg["twist_slice"]) == (48, 51)
-        assert alg.bc_cfg["wandb_run_path"].endswith("69u48n8l")  # alpha_stand.onnx's run
+        assert tuple(alg.bc_cfg["gravity_slice"]) == layout.OBS["gravity"] == (3, 6)
+        assert tuple(alg.bc_cfg["twist_slice"]) == layout.OBS["twist"] == (51, 54)
+        assert alg.bc_cfg["exclude_mouth"] is True
+        if vs.ENABLE_BASELINE_STAND_TEACHER:
+            # 2026-12: the baseline velstand teaches the get-up (alpha_stand is weaker on the new model)
+            assert alg.bc_cfg["wandb_run_path"].endswith("j3tf601c") and alg.bc_cfg["hf_checkpoint"] is None
+        else:
+            assert alg.bc_cfg["wandb_run_path"].endswith("69u48n8l")  # alpha_stand.onnx's run
+        assert alg.bc_cfg["max_teacher_head_yaw"] == vs.TEACHER_MAX_HEAD_YAW
 
 
 def test_fallen_mask_from_obs():
@@ -367,20 +385,25 @@ def test_reference_recipe_constants():
     assert vs.EXPERT_BC_COEF == 1.0 and vs.FALLEN_SMOOTHNESS_SCALE == 0.1
     assert vs.SERVO_STALL_WEIGHT == -0.05 and vs.GENTLE_RISE_WEIGHT == 0.005
     p = vs.make_microduck_velstand_env_cfg().events["random_prone_init"].params
-    assert p.get("joint_random_prob", 0.0) == 0.0  # post-fall-like spawns OFF in the reference recipe
+    # post-fall-like spawns were OFF in the reference recipe; the 2026-10 stand-up coverage turns them
+    # back on together with the head-masked teacher (runs 5/6 failed on the teacher label, not the spawns)
+    # 2026-12 (VS-4): random-joint spawns alone (ENABLE_RANDOM_JOINT_SPAWNS), no teacher change
+    want = (vs.WIDE_JOINT_RANDOM_PROB if vs.ENABLE_WIDE_SPAWNS
+            else vs.RANDOM_JOINT_SPAWN_PROB if vs.ENABLE_RANDOM_JOINT_SPAWNS else 0.0)
+    assert p.get("joint_random_prob", 0.0) == want
 
 
 def test_randomize_servo_joints_uniform_respects_limits(monkeypatch):
-    lo = torch.tensor([-1.0] * 14); hi = torch.tensor([1.0] * 14); hi[7] = 3.0; lo[7] = -3.0
+    lo = torch.tensor([-1.0] * 15); hi = torch.tensor([1.0] * 15); hi[7] = 3.0; lo[7] = -3.0
     written = {}
 
     class _D:
         joint_pos_limits = torch.stack([lo, hi], dim=-1).unsqueeze(0).repeat(4, 1, 1)
-        joint_pos = torch.zeros(4, 14)
+        joint_pos = torch.zeros(4, 15)
 
     class _A:
         data = _D()
-        def find_joints(self, pattern): return list(range(14)), [f"j{i}" for i in range(14)]
+        def find_joints(self, pattern): return list(range(15)), list(layout.JOINT_NAMES)
         def write_joint_position_to_sim(self, pos, joint_ids=None, env_ids=None): assert joint_ids is None and env_ids is not None; written["pos"] = pos.clone()
         def write_joint_velocity_to_sim(self, vel, joint_ids=None, env_ids=None): assert env_ids is not None; written["vel"] = vel.clone()
 
@@ -390,7 +413,7 @@ def test_randomize_servo_joints_uniform_respects_limits(monkeypatch):
     torch.manual_seed(0)
     microduck_mdp.randomize_servo_joints_uniform(_E(), torch.arange(4), range_frac=0.8)
     pos = written["pos"]
-    assert pos.shape == (4, 14) and (written["vel"] == 0).all()
+    assert pos.shape == (4, 15) and (written["vel"] == 0).all()
     assert (pos[:, :7].abs() <= 0.8 + 1e-6).all() and (pos[:, 7].abs() <= 2.4 + 1e-6).all()
     assert pos.std() > 0.3  # actually randomized, not HOME
 
@@ -406,3 +429,199 @@ def test_prone_spawn_adds_terrain_origin_z():
     z = env.sim.data.qpos[:, 2]
     assert torch.allclose(z, torch.tensor([0.07, 0.37, 0.19, 0.12]), atol=1e-6)
     assert (torch.rad2deg(torch.acos((1 - 2 * (env.sim.data.qpos[:, 4] ** 2 + env.sim.data.qpos[:, 5] ** 2)).clamp(-1, 1))) > 89).all()
+
+
+def test_body_frame_masks():
+    """Standing + tilt-only → stand expert; standing + z → off-anchor, no teacher; walking or zero body → untouched."""
+    from mjlab_microduck.tasks.distill import body_frame_masks
+    obs = torch.zeros(5, 61)
+    obs[0, 55 + 3] = 0.1                       # standing, roll only → teach
+    obs[1, 55 + 2] = -0.02; obs[1, 55 + 4] = 0.1  # standing, z + pitch → free
+    obs[2, 48] = 0.3; obs[2, 55 + 3] = 0.1     # walking with a (stale) body value → untouched
+    obs[3, 55 + 0] = 0.002                     # standing, x/y alive noise only → untouched (stays anchored)
+    frames, teach = body_frame_masks(obs, (48, 51), (55, 61), (2, 3, 4), (2,))
+    assert frames.tolist() == [True, True, False, False, False]
+    assert teach.tolist() == [True, False, False, False, False]
+
+
+def test_body_control_wired():
+    if not vs.ENABLE_BODY_CONTROL:
+        return
+    cfg = vs.make_microduck_velstand_env_cfg()
+    cmds = list(cfg.commands)
+    assert cmds.index("twist") < cmds.index("body_pose")  # gate reads the twist term computed this step
+    b = cfg.commands["body_pose"]
+    assert type(b).__name__ == "StandingGatedPoseCommandCfg" and b.zero_command_prob == vs.BODY_ZERO_CMD_PROB
+    assert len(b.ranges) == 6 and b.axis_zero_prob[2] == vs.BODY_Z_ZERO_PROB
+    # final stage covers the full range; x/y/yaw stay inside alpha_stand's normalizer comfort zone
+    final = cfg.curriculum["body_pose_range"].params["range_stages"][-1]["ranges"]
+    assert final[3][1] == pytest.approx(vs.BODY_CMD_MAX_ANGLE) and final[2] == pytest.approx(vs.BODY_CMD_Z_RANGE)
+    assert abs(final[0][1]) <= 0.005 and abs(final[5][1]) <= 0.05
+    r = cfg.rewards["body_pose_tracking"]
+    assert r.weight > 0 and r.params["standing_gate_command_name"] == "twist"
+    assert r.params["axis_weights"] == (0.0, 0.0, 1.0, 1.0, 1.0, 0.0) and r.params["nominal_height"] == vs.BODY_NOMINAL_Z
+    assert cfg.rewards["upright"].func.__name__ == "upright_body_cmd_relative" and cfg.rewards["upright"].weight == 2.0
+    assert cfg.rewards["pose"].func.__name__ == "variable_posture_body_relaxed"
+    bc = vs.MicroduckVelStandRlCfg.algorithm.bc_cfg
+    assert tuple(bc["body_slice"]) == layout.OBS["body_pose"] == (58, 64) and tuple(bc["body_no_teacher_axes"]) == (2,)
+
+
+def test_turn_in_place_mask():
+    from mjlab_microduck.tasks.distill import turn_in_place_mask
+    obs = torch.zeros(4, 61)
+    obs[0, 50] = 0.3                   # turn in place → unanchored
+    obs[1, 48] = 0.2; obs[1, 50] = 0.6  # walking + turning → stays anchored
+    obs[2, 48] = 0.2                   # walking straight
+    assert turn_in_place_mask(obs, (48, 51)).tolist() == [True, False, False, False]
+
+
+def test_yaw_fix_wired():
+    if not vs.ENABLE_YAW_FIX:
+        return
+    cfg = vs.make_microduck_velstand_env_cfg()
+    # stock term untouched (its far-error gradient is what run sape62zb lost), fine term added
+    base = make_microduck_velocity_env_cfg()
+    assert cfg.rewards["track_angular_velocity"].func is base.rewards["track_angular_velocity"].func
+    assert cfg.rewards["track_angular_velocity"].params["std"] == base.rewards["track_angular_velocity"].params["std"]
+    f = cfg.rewards["track_yaw_fine"]
+    assert f.func.__name__ == "track_yaw_rate_fine" and f.weight > 0 and f.params["std"] < base.rewards["track_angular_velocity"].params["std"]
+    tw = cfg.commands["twist"]
+    assert tw.turn_in_place_min_frac == vs.TURN_IN_PLACE_MIN_FRAC and tw.rel_turn_in_place_envs == vs.TURN_IN_PLACE_FRACTION_VELSTAND
+    assert vs.MicroduckVelStandRlCfg.algorithm.bc_cfg["unanchor_turn_in_place"] is True
+
+
+# ── 2026-10 stand-up coverage: wide spawns + head-masked teacher ─────────────
+
+def test_wide_spawns_wired():
+    p = vs.make_microduck_velstand_env_cfg().events["random_prone_init"].params
+    if not vs.ENABLE_WIDE_SPAWNS:
+        assert p.get("so3_prob", 0.0) == 0.0 and p.get("sit_prob", 0.0) == 0.0
+        return
+    assert p["so3_prob"] == vs.WIDE_SO3_PROB and p["sit_prob"] == vs.WIDE_SIT_PROB
+    assert p["sit_params"]["sitting_joint_overrides"] == vs.SIT_JOINT_OVERRIDES
+    # the curriculum stages must not overwrite the coverage params (shallow merge)
+    for st in vs.PRONE_RAMP_STAGES:
+        assert not {"joint_random_prob", "so3_prob", "sit_prob"} & set(st["params"])
+    # total spawn slice stays bounded so walking keeps the majority of resets
+    final = vs.PRONE_RAMP_STAGES[-1]["params"]
+    assert final["prone_prob"] + final["crouch_prob"] + p["sit_prob"] <= 0.75
+
+
+def test_so3_spawns_are_random_orientations_with_random_joints(monkeypatch):
+    torch.manual_seed(0)
+    n = 512
+    env = _SpawnEnv(n)
+    jr_ids = []
+    monkeypatch.setattr(microduck_mdp, "randomize_servo_joints_uniform", lambda e, ids, **k: jr_ids.append(ids.clone()))
+    microduck_mdp.maybe_set_random_prone_orientation(env, torch.arange(n), prone_prob=1.0, prone_z_min=0.07, prone_z_max=0.07,
+                                                    so3_prob=1.0, so3_extra_z=0.04, joint_random_extra_z=0.06)
+    q = env.sim.data.qpos[:, 3:7]
+    assert torch.allclose(q.norm(dim=1), torch.ones(n), atol=1e-5)
+    tilt, _, _ = _tilt_and_axes(q)
+    # uniform on SO(3): cos(tilt) uniform on [-1, 1] → tilt spread over the whole range, not ±90° only
+    assert (tilt < 45).float().mean() > 0.1 and (tilt > 135).float().mean() > 0.1
+    assert len(jr_ids) == 1 and jr_ids[0].numel() == n  # every so3 spawn gets random joints
+    assert torch.allclose(env.sim.data.qpos[:, 2], torch.full((n,), 0.07 + 0.04 + 0.06), atol=1e-6)
+
+
+def test_sit_slice_is_exclusive(monkeypatch):
+    torch.manual_seed(0)
+    n = 2000
+    env = _SpawnEnv(n)
+    got = {}
+    monkeypatch.setattr(microduck_mdp, "set_random_ground_state", lambda e, ids, **k: got.update(ids=ids.clone(), k=k))
+    monkeypatch.setattr(microduck_mdp, "set_random_crouch_state", lambda e, ids, **k: got.update(crouch=ids.clone()))
+    microduck_mdp.maybe_set_random_prone_orientation(env, torch.arange(n), prone_prob=0.4, crouch_prob=0.2, sit_prob=0.1,
+                                                    prone_z_min=0.07, prone_z_max=0.07, sit_params={"sitting_z_min": 0.06})
+    assert abs(got["ids"].numel() / n - 0.1) < 0.03 and got["k"]["sitting_prob"] == 1.0 and got["k"]["sitting_z_min"] == 0.06
+    assert not set(got["ids"].tolist()) & set(got["crouch"].tolist())
+    tilt, _, _ = _tilt_and_axes(env.sim.data.qpos[:, 3:7])
+    assert not set(got["ids"].tolist()) & set(torch.nonzero(tilt > 89).flatten().tolist())  # not also prone
+
+
+def test_expert_input_masks_only_selected_rows():
+    from mjlab_microduck.tasks.distill import expert_input
+    obs = torch.ones(3, layout.OBS_LEN)
+    tw = layout.OBS["twist"]
+    out = expert_input(obs, tw, mask_cols=vs.TEACHER_MASK_COLS, mask_rows=torch.tensor([True, False, True]))
+    assert (out[:, tw[0]:tw[1]] == 0).all()                 # twist always zeroed for the stand expert
+    assert (out[0, list(vs.TEACHER_MASK_COLS)] == 0).all() and (out[1, list(vs.TEACHER_MASK_COLS)] == 1).all()
+    others = [c for c in range(layout.OBS_LEN) if c not in vs.TEACHER_MASK_COLS and not tw[0] <= c < tw[1]]
+    assert (out[:, others] == 1).all()                      # ang_vel, gravity, head/body cmds kept
+    assert (obs == 1).all()                                 # input untouched
+
+
+def test_teacher_mask_cols_are_the_joint_blocks():
+    """ang_vel 0:3, gravity 3:6, joint_pos 6:21, joint_vel 21:36, last action 36:51 (15 joints incl. the
+    mouth) — mask = all joint state."""
+    assert vs.TEACHER_MASK_COLS == tuple(range(6, 51)) == tuple(range(*layout.JOINT_BLOCKS))
+    cfg = vs.make_microduck_velstand_env_cfg()
+    assert list(cfg.observations["actor"].terms)[:5] == ["base_ang_vel", "projected_gravity", "joint_pos", "joint_vel", "actions"]
+
+
+def test_joint_masked_teacher_wired():
+    bc = vs.MicroduckVelStandRlCfg.algorithm.bc_cfg
+    if vs.ENABLE_JOINT_MASKED_TEACHER:
+        assert tuple(bc["expert_mask_cols"]) == vs.TEACHER_MASK_COLS
+        # masking from the 35° BC gate broke the end of the rise (emulated) — keep it well above
+        assert bc["expert_mask_tilt_deg"] == vs.TEACHER_MASK_TILT_DEG >= 70.0 > bc["gate_tilt_deg"]
+    else:
+        assert not bc.get("expert_mask_cols")
+    assert bc["coef"] == 1.0 and bc["anchor_coef"] == 1.0  # teacher strengths unchanged
+
+
+def test_remap_anchor_yaw_table_lookup():
+    from mjlab_microduck.tasks.distill import remap_anchor_yaw
+    t = vs.ANCHOR_YAW_REMAP
+    obs = torch.zeros(6, 61)
+    obs[:, 48:51] = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.3], [0.0, 0.0, -1.0], [0.2, 0.0, 0.6], [0.15, 0.0, 0.6], [0.3, 0.0, 0.0]])
+    obs[:, 0] = 7.0
+    out = remap_anchor_yaw(obs, (48, 51), t)
+    ti = lambda c: list(t["targets"]).index(c)
+    assert out[0, 50] == 0 and out[5, 50] == 0                                  # standing / straight walking unchanged
+    assert abs(out[1, 50].item() - t["pos"][0][ti(0.3)]) < 1e-5                   # knot hit, in place
+    assert abs(out[2, 50].item() + t["neg"][0][ti(1.0)]) < 1e-5                   # sign kept, own direction table
+    assert abs(out[3, 50].item() - t["pos"][2][ti(0.6)]) < 1e-5
+    mid = 0.5 * (t["pos"][1][ti(0.6)] + t["pos"][2][ti(0.6)])
+    assert abs(out[4, 50].item() - mid) < 1e-5                                   # linear in |v_xy| between knots
+    assert (out[:, :50] == obs[:, :50]).all() and (out[:, 51:] == obs[:, 51:]).all()  # only the yaw command changes
+    assert (obs[:, 50] != out[:, 50]).any() and obs[1, 50] == 0.3               # input untouched
+
+
+def test_anchor_yaw_remap_wired():
+    bc = vs.MicroduckVelStandRlCfg.algorithm.bc_cfg
+    if not vs.ENABLE_ANCHOR_YAW_REMAP:
+        assert not bc.get("anchor_yaw_remap")
+        return
+    assert bc["anchor_yaw_remap"] is vs.ANCHOR_YAW_REMAP and not bc.get("unanchor_turn_in_place")
+    t = vs.ANCHOR_YAW_REMAP
+    for key in ("pos", "neg"):
+        assert len(t[key]) == len(t["lin"]) and all(len(r) == len(t["targets"]) for r in t[key])
+        assert all(list(r) == sorted(r) and r[0] > 0 for r in t[key])            # monotone, never maps a turn to 0
+    cfg = vs.make_microduck_velstand_env_cfg()
+    assert cfg.rewards["track_yaw_fine"].weight > 0 and cfg.commands["twist"].turn_in_place_min_frac == vs.YAW_REMAP_TURN_IN_PLACE_MIN_FRAC
+
+
+
+def test_bc_leaves_head_yaw_beyond_the_teachers_to_ppo():
+    """Frames whose head-yaw command exceeds max_teacher_head_yaw get no BC label at all."""
+    from mjlab_microduck.tasks import distill
+    import inspect
+    src = inspect.getsource(distill.PpoWithExpertBc._bc_update)
+    assert 'layout.OBS["head_pose"][0] + 2' in src and "~beyond" in src
+    assert layout.JOINT_NAMES.index("head_yaw") == layout.NECK[2]  # head_pose order = neck joints order
+
+
+
+def test_random_joint_spawns_wired():
+    cfg = vs.make_microduck_velstand_env_cfg()
+    p = cfg.events["random_prone_init"].params
+    if vs.ENABLE_RANDOM_JOINT_SPAWNS and not vs.ENABLE_WIDE_SPAWNS:
+        assert p["joint_random_prob"] == vs.RANDOM_JOINT_SPAWN_PROB > 0
+        assert p["joint_range_frac"] == vs.RANDOM_JOINT_SPAWN_RANGE_FRAC
+        assert "so3_prob" not in p and "sit_prob" not in p   # only the random-joint piece
+
+
+def test_sit_joint_overrides_name_the_legs():
+    names = {layout.JOINT_NAMES[i] for i in vs.SIT_JOINT_OVERRIDES}
+    assert names == {f"{s}_{j}" for s in ("left", "right") for j in ("hip_roll", "hip_pitch", "knee", "ankle")}

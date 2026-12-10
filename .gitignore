@@ -41,3 +41,6 @@ logdir/.claude/worktrees/
 ckpts
 .venv-metal
 .DS_Store
+src/mjlab_microduck/robot/microduck_bak/
+src/mjlab_microduck/robot/microduck_fullexport/
+media/

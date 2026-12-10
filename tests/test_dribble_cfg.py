@@ -18,16 +18,16 @@ def test_env_builds_train_and_play():
     assert dc.make_microduck_dribble_env_cfg(play=True) is not None
 
 
-def test_obs_slots_keep_61d_layout():
+def test_obs_slots_keep_the_family_layout():
     cfg = dc.make_microduck_dribble_env_cfg()
     actor = list(cfg.observations["actor"].terms)
     critic = list(cfg.observations["critic"].terms)
-    # Command block stays last and in order: twist, head(4)=ball, body(6)=zeros.
-    assert actor[-3:] == ["command", "head_command", "body_command"]
+    # Command block stays last and in order: twist, head(4)=ball, body(6)=zeros, mouth(1) (layout.py).
+    assert actor[-4:] == ["command", "head_command", "body_command", "mouth_command"]
     assert cfg.observations["actor"].terms["head_command"].func is microduck_mdp.dribble_ball_obs
     assert cfg.observations["actor"].terms["body_command"].params == {"dim": 6}
     assert cfg.observations["actor"].terms["head_command"].delay_max_lag >= 1
-    assert critic[-2:] == ["head_command", "body_command"]
+    assert critic.index("head_command") + 1 == critic.index("body_command")
     assert cfg.observations["critic"].terms["body_command"].scale == dc.CRITIC_BALL_SCALE
 
 

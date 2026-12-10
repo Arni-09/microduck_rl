@@ -15,7 +15,17 @@ def test_cfg():
     cfg, blind = load_env_cfg(T), load_env_cfg("Mjlab-BallKick-Flat-MicroDuck")
     assert cfg.observations["actor"].terms["head_command"].func is mdp.kick_ball_estimate_obs
     assert list(cfg.events).index("kick_ball_estimate") > list(cfg.events).index("reset_ball")
-    assert {k: (r.func, r.weight) for k, r in cfg.rewards.items()} == {k: (r.func, r.weight) for k, r in blind.rewards.items()}
+    # Pollen's base kick moved to K-1/K-2; BallKickSee keeps the pre-K-1 recipe kick B was trained under.
+    assert set(blind.rewards) - set(cfg.rewards) == {"leg_joint_vel_l2", "neck_joint_vel_l2"}
+    assert set(cfg.rewards) <= set(blind.rewards)
+    pinned = {"ball_forward_velocity": 12.0, "ball_speed_overshoot": -4.0, "body_ang_vel": -0.05}
+    for k, r in cfg.rewards.items():
+        assert r.func is blind.rewards[k].func
+        assert r.weight == pinned.get(k, blind.rewards[k].weight), k
+    assert cfg.rewards["ball_forward_velocity"].params["max_speed"] == 1.0
+    assert cfg.rewards["ball_speed_overshoot"].params["target_speed"] == 1.0
+    assert "head_start" not in cfg.events and "head_start" in blind.events
+    assert cfg.curriculum["action_rate_weight"].params["weight_stages"][-1]["weight"] == -1.0
     widths = [n for _, n in SEE_NOISE_STAGES]
     assert widths == sorted(widths) and widths[-1] == (0.025, 0.04)
     assert SEE_NOMINAL[0] - widths[-1][0] - 0.035 > 0.034  # ball's rear surface stays ahead of the toe tip

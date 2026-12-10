@@ -21,6 +21,8 @@ import os
 
 import torch
 
+from mjlab_microduck import layout
+
 LANE, STALL_S, MIN_GAP = 1.0, 30.0, 0.5
 R_ORBIT, V_MAX, VY_MAX, W_MAX = 0.25, 0.25, 0.1, 0.6
 VX_MIN, VY_MIN, WZ_MIN = 0.12, 0.12, 0.3          # walker dead-zone floors; lineup_exam's 0.1/0.08/0.25 deadlocked
@@ -146,7 +148,7 @@ def main(a):
             key = ("robot" if ent in ("a", "b") else "ball", short)
             if key in src:
                 maps.setdefault(ent, []).append((src[key][0], va, wd, wd == 7))
-        assert set(maps) == {"a", "b", "ball"} and len(maps["a"]) == len(maps["b"]) == 15, maps.keys()
+        assert set(maps) == {"a", "b", "ball"} and len(maps["a"]) == len(maps["b"]) == 1 + layout.N_JOINTS, maps.keys()  # free joint + servos
         if a.record:  # offscreen, same camera; one rally of --secs written to an mp4
             import imageio.v2 as imageio
             from render_step_videos import W, H, hud

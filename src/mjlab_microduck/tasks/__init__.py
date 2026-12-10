@@ -1,10 +1,13 @@
-from mjlab_microduck.train_hook import maybe_submit_to_hf_jobs
+from mjlab_microduck.train_hook import maybe_init_checkpoint, maybe_submit_to_hf_jobs
 
 # `train <task> ... --hf-jobs` submits to HF Jobs and exits here, before any
 # of the cfg imports below: this module is what mjlab's plugin loader pulls
 # in, and it is the only train path no install order can take from us (see
 # train_hook.py). A no-op without the flag.
 maybe_submit_to_hf_jobs()
+# `--init-checkpoint <path | hf://bundle>`: resume/warm-start from a shared training bundle
+# (checkpoints.py, docs/training_checkpoints.md). A no-op without the flag.
+maybe_init_checkpoint()
 
 from mjlab.tasks.registry import register_mjlab_task
 from mjlab.tasks.velocity.rl import VelocityOnPolicyRunner
@@ -51,6 +54,7 @@ from .microduck_ball_kick_env_cfg import (
     MicroduckBallKickAimWalkStartRlCfg,
     MicroduckBallKickRlCfg,
     MicroduckBallKickSeeRlCfg,
+    MicroduckBallKickLeftRlCfg,
 )
 from .microduck_pass_env_cfg import make_microduck_pass_env_cfg, MicroduckPassRlCfg
 from .microduck_dribble_env_cfg import (
@@ -190,6 +194,16 @@ register_mjlab_task(
     env_cfg=make_microduck_ball_kick_env_cfg(),
     play_env_cfg=make_microduck_ball_kick_env_cfg(play=True),
     rl_cfg=MicroduckBallKickRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Same with the LEFT foot (separate run / experiment ball_kick_left). The right task
+# follows the module-level KICK_FOOT flag (default "right").
+register_mjlab_task(
+    task_id="Mjlab-BallKickLeft-Flat-MicroDuck",
+    env_cfg=make_microduck_ball_kick_env_cfg(kick_foot="left"),
+    play_env_cfg=make_microduck_ball_kick_env_cfg(play=True, kick_foot="left"),
+    rl_cfg=MicroduckBallKickLeftRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

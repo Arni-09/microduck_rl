@@ -89,18 +89,47 @@ BALL_OFFSET_ABS_Y = 0.042
 # policy's swing robust to real-world aiming error.
 BALL_POS_NOISE_XY = 0.015
 
-# Target kick speed (m/s). The first trained policy (linear reward capped at
-# 5 m/s) kicked much harder than needed — this tames the kick to a gentle,
-# controlled tap. NOTE: the kick reward weights below are scaled to keep the
-# at-target payoff ≈ +3/step regardless of this value (weight ≈ 3/target for
-# the capped term) — if you change the target, rescale the weights with it.
-BALL_TARGET_SPEED = 1.0
+# Target kick speed (m/s). History: linear reward capped at 5 m/s (kicked far
+# too hard) → target 1.0 (the 2026-09 deployed kicks: ball peak 1.35 m/s, ~5 m
+# roll, bang-bang legs) → 0.5 (2026-12, K-1: "they don't need to kick that hard";
+# measured 0.6 m/s / 2.3 m — "a little too soft" on the DVT) → 0.8 (K-2, aiming at 0.9).
+#
+# Why the ball overshoots the target: the capped reward pays every step the ball
+# rolls at ≥ target, and the 15 g ball decelerates only ~0.18 m/s², so a harder
+# kick buys more steps at the cap. At the optimum, d(return)/d(kick speed) = 0:
+#     KICK_W · (time below target) = OVERSHOOT_W · (time above target)
+# so the ball stays above target for a fraction KICK_W / (KICK_W + OVERSHOOT_W) of
+# the post-kick episode. 12 / 4 (target 1.0) put it ~3 s above → peak ≈ target +
+# 0.5 m/s, as measured. A 1:2 ratio puts it ~1.5 s above; measured at target 0.5:
+# peak 0.6 m/s (the ball decelerates faster than the 0.18 m/s² estimate at low speed).
+# The at-target payoff (KICK_W · target = 12/step) is kept from the 1.0 recipe.
+BALL_TARGET_SPEED = 0.8
+BALL_KICK_WEIGHT = 12.0 / BALL_TARGET_SPEED
+BALL_OVERSHOOT_WEIGHT = -2.0 * BALL_KICK_WEIGHT
+
+# ── Smoothness (K-1, 2026-12): the deployed kicks were harsh (leg |Δaction| ~1.5
+# rad per 20 ms step, kick leg 10-12 rad/s, trunk |ω| 4-6 rad/s). Fine-tuned from
+# the deployed kicks, so these act from step 0 (the skill already exists).
+LEG_JOINT_VEL_WEIGHT  = -0.01   # Σ q̇² over the 10 leg joints
+BODY_ANG_VEL_WEIGHT   = -0.2    # was -0.05
+ACTION_RATE_FINAL     = -1.5    # was -1.0 (velocity's ramp end)
+
+# ── Head start (K-1): kicks are triggered from a walk with the head wherever the
+# head command left it, and the deployed kicks did odd things away from HOME (hit
+# 63% instead of 100%). The episode starts with the neck/head offset from HOME by
+# U(±range) [rad] (neck_pitch, head_pitch, head_yaw, head_roll) in HEAD_START_PROB
+# of the envs; the neck pose reward brings it home, the neck speed penalty slowly.
+# Same ranges as scripts/kick_bench.py --head random.
+HEAD_START_RANGE = (0.6, 0.6, 1.5, 0.25)
+HEAD_START_PROB  = 0.75
+NECK_JOINT_VEL_WEIGHT = -0.02
 
 # Trunk standing height (measured natural equilibrium at HOME — see standup env).
 STAND_Z = 0.115
 
-_LEG_JOINTS  = [0, 1, 2, 3, 4, 9, 10, 11, 12, 13]
-_NECK_JOINTS = [5, 6, 7, 8]
+from mjlab_microduck import layout as _layout
+_LEG_JOINTS  = list(_layout.LEGS)  # servo view, layout.py
+_NECK_JOINTS = list(_layout.NECK)
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp import dr
@@ -223,28 +252,23 @@ def make_microduck_ball_kick_env_cfg(
             del cfg.rewards[name]
 
     # ── Rewards: kick objective — TARGET speed, not max speed ────────────────
-    # Two-sided landscape peaking at BALL_TARGET_SPEED (0.25 m/s — a gentle tap):
+    # Two-sided landscape around BALL_TARGET_SPEED (see the constants at the top
+    # for why the weight RATIO sets how far the ball overshoots):
     #   • ball_forward_velocity, linear and CAPPED at the target: dense
-    #     bootstrap gradient from the first touch. Weight 12.0 = 3.0/target so
-    #     the at-target payoff stays ≈ +3/step (with the old weight 3.0 the
-    #     payoff would be 0.75/step — too weak vs the ~7/step standing stack to
-    #     justify the swing's transient pose/upright cost).
-    #   • ball_speed_overshoot_penalty (weight -4.0): each m/s above target
-    #     costs -4/step while it persists. Needed because the cap alone does
-    #     NOT tame the kick — a harder kick keeps the ball at the cap for more
-    #     steps, so total (per-step × rolling time) reward still grows with
-    #     strike speed.
-    # Slopes stay asymmetric (+12/(m/s) below, -4/(m/s) above): the optimum
-    # sits at the target, but erring hard stays much cheaper than not kicking
-    # (net reward only hits 0 at ~1.0 m/s, 4× the target).
+    #     bootstrap gradient from the first touch, at-target payoff 12/step.
+    #   • ball_speed_overshoot_penalty: each m/s above target costs every step
+    #     it persists. The cap alone does NOT tame the kick — a harder kick keeps
+    #     the ball at the cap for more steps.
+    # Not kicking forfeits ~12/step for the whole episode, so even the steep
+    # overshoot side keeps "kick a bit hard" far better than "don't kick".
     cfg.rewards["ball_forward_velocity"] = RewardTermCfg(
         func=microduck_mdp.ball_forward_velocity,
-        weight=12.0,
+        weight=BALL_KICK_WEIGHT,
         params={"asset_name": "ball", "max_speed": BALL_TARGET_SPEED},
     )
     cfg.rewards["ball_speed_overshoot"] = RewardTermCfg(
         func=microduck_mdp.ball_speed_overshoot_penalty,
-        weight=-4.0,
+        weight=BALL_OVERSHOOT_WEIGHT,
         params={"asset_name": "ball", "target_speed": BALL_TARGET_SPEED},
     )
 
@@ -302,8 +326,18 @@ def make_microduck_ball_kick_env_cfg(
     # ── Sim2real regularisers — velocity parity (see standup env rationale) ──
     cfg.rewards["action_rate_l2"].weight = -0.1  # stage-0; curriculum ramps to -1.0
     cfg.rewards["body_ang_vel"].params["asset_cfg"].body_names = ("trunk_base",)
-    cfg.rewards["body_ang_vel"].weight = -0.05
+    cfg.rewards["body_ang_vel"].weight = BODY_ANG_VEL_WEIGHT
     cfg.rewards["angular_momentum"].weight = -0.02
+
+    # K-1 smoothness: a slower swing (leg joint speed) and a head that returns
+    # home slowly from a non-HOME start (a 38%-of-mass head whipped home is what
+    # unbalanced the deployed kicks).
+    cfg.rewards["leg_joint_vel_l2"] = RewardTermCfg(
+        func=microduck_mdp.leg_joint_vel_l2, weight=LEG_JOINT_VEL_WEIGHT,
+    )
+    cfg.rewards["neck_joint_vel_l2"] = RewardTermCfg(
+        func=microduck_mdp.neck_joint_vel_l2, weight=NECK_JOINT_VEL_WEIGHT,
+    )
 
     cfg.rewards["self_collisions"] = RewardTermCfg(
         func=mdp.self_collision_cost,
@@ -387,6 +421,9 @@ def make_microduck_ball_kick_env_cfg(
             func=microduck_mdp.zero_command_padding, params={"dim": 6},
         )
 
+    # Mouth command: obs slot LAST in the command block (65-D layout, layout.py) + tracking reward.
+    microduck_mdp.add_mouth_command(cfg)
+
     # CRITIC-ONLY ball state (asymmetric actor-critic): the actor stays blind
     # to the ball (no ball sensing on the real robot), the critic uses it to
     # predict the kick payoff.
@@ -448,6 +485,14 @@ def make_microduck_ball_kick_env_cfg(
             "standing_z_min":   0.11,
             "standing_z_max":   0.12,
         },
+    )
+
+    # Neck/head start away from HOME (after reset_robot_joints, which it
+    # overrides on the neck only).
+    cfg.events["head_start"] = EventTermCfg(
+        func=microduck_mdp.randomize_neck_start,
+        mode="reset",
+        params={"offset_range": HEAD_START_RANGE, "prob": HEAD_START_PROB},
     )
 
     # Ball placement — MUST come after set_ground_state (events run in dict
@@ -571,6 +616,7 @@ def make_microduck_ball_kick_env_cfg(
                 {"step": 1000 * 24,  "weight": -0.6},
                 {"step": 1250 * 24,  "weight": -0.8},
                 {"step": 1500 * 24,  "weight": -1.0},
+                {"step": 1750 * 24,  "weight": ACTION_RATE_FINAL},
             ],
         },
     )
@@ -638,9 +684,36 @@ SEE_EST_STD = 0.01     # m, per axis (monocular ground-plane estimate at ~0.3 m)
 SEE_OBS_SCALE = 0.25
 
 
+# Pre-K-1 kick recipe, pinned for BallKickSee / BallKickAim (2026-12 upstream merge). Pollen's base kick moved to
+# K-1/K-2 (ball target 1.0 -> 0.8 m/s with a 2x overshoot penalty, leg/neck joint-velocity costs, body_ang_vel
+# -0.05 -> -0.2, action_rate final -1.0 -> -1.5, random neck start). Our kick tasks keep the recipe kick B
+# (kick-aim-walkstart-from-kicksee499-s1@999) was trained under, so the task ids keep their meaning across the
+# robot-model change; adopting K-2 is a separate, named experiment (kick-aim v2).
+PRE_K1_BALL_TARGET_SPEED = 1.0
+PRE_K1_KICK_WEIGHT, PRE_K1_OVERSHOOT_WEIGHT = 12.0, -4.0
+PRE_K1_BODY_ANG_VEL_WEIGHT = -0.05
+PRE_K1_ACTION_RATE_FINAL = -1.0
+
+
+def _pin_pre_k1_kick(cfg: ManagerBasedRlEnvCfg) -> None:
+    r = cfg.rewards
+    r["ball_forward_velocity"].weight = PRE_K1_KICK_WEIGHT
+    r["ball_forward_velocity"].params = {**r["ball_forward_velocity"].params, "max_speed": PRE_K1_BALL_TARGET_SPEED}
+    r["ball_speed_overshoot"].weight = PRE_K1_OVERSHOOT_WEIGHT
+    r["ball_speed_overshoot"].params = {**r["ball_speed_overshoot"].params, "target_speed": PRE_K1_BALL_TARGET_SPEED}
+    r["body_ang_vel"].weight = PRE_K1_BODY_ANG_VEL_WEIGHT
+    r.pop("leg_joint_vel_l2", None)
+    r.pop("neck_joint_vel_l2", None)
+    cfg.events.pop("head_start", None)
+    ar = cfg.curriculum.get("action_rate_weight")
+    if ar is not None:
+        ar.params["weight_stages"] = [s for s in ar.params["weight_stages"] if s["weight"] >= PRE_K1_ACTION_RATE_FINAL]
+
+
 def make_microduck_ball_kick_see_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     from mjlab_microduck.tasks.microduck_velstand_env_cfg import _collapse_curricula_to_final
     cfg = make_microduck_ball_kick_env_cfg(play=play, kick_foot="right")
+    _pin_pre_k1_kick(cfg)  # before the warm-start collapse, so it lands on the old final stages
     if WARM_START and not play:
         _collapse_curricula_to_final(cfg)
     rb = cfg.events["reset_ball"].params
@@ -713,44 +786,49 @@ def make_microduck_ball_kick_aim_env_cfg(play: bool = False, walk_start: bool = 
 
 # ── RL runner config ──────────────────────────────────────────────────────────
 
-MicroduckBallKickRlCfg = RslRlOnPolicyRunnerCfg(
-    actor=RslRlModelCfg(
-        hidden_dims=(512, 256, 128),
-        activation="elu",
-        obs_normalization=True,  # normalizer MUST be baked into ONNX by export.py
-        distribution_cfg={
-            "class_name": "GaussianDistribution",
-            "init_std": 1.0,
-            "std_type": "scalar",
-        },
-    ),
-    critic=RslRlModelCfg(
-        hidden_dims=(512, 256, 128),
-        activation="elu",
-        obs_normalization=True,
-    ),
-    algorithm=PpoWithSymmetryCfg(
-        value_loss_coef=1.0,
-        use_clipped_value_loss=True,
-        clip_param=0.2,
-        entropy_coef=0.01,
-        num_learning_epochs=5,
-        num_mini_batches=4,
-        learning_rate=1.0e-3,
-        schedule="adaptive",
-        gamma=0.99,
-        lam=0.95,
-        desired_kl=0.01,
-        max_grad_norm=1.0,
-        symmetry_cfg=SYMMETRY_CFG if ENABLE_SYMMETRY else None,
-    ),
-    wandb_project="mjlab_microduck",
-    experiment_name=f"ball_kick_{KICK_FOOT}",
-    run_name=f"ball_kick_{KICK_FOOT}",
-    save_interval=250,
-    num_steps_per_env=24,
-    max_iterations=10_000,
-)
+def _ball_kick_rl_cfg(kick_foot: str) -> RslRlOnPolicyRunnerCfg:
+    return RslRlOnPolicyRunnerCfg(
+        actor=RslRlModelCfg(
+            hidden_dims=(512, 256, 128),
+            activation="elu",
+            obs_normalization=True,  # normalizer MUST be baked into ONNX by export.py
+            distribution_cfg={
+                "class_name": "GaussianDistribution",
+                "init_std": 1.0,
+                "std_type": "scalar",
+            },
+        ),
+        critic=RslRlModelCfg(
+            hidden_dims=(512, 256, 128),
+            activation="elu",
+            obs_normalization=True,
+        ),
+        algorithm=PpoWithSymmetryCfg(
+            value_loss_coef=1.0,
+            use_clipped_value_loss=True,
+            clip_param=0.2,
+            entropy_coef=0.01,
+            num_learning_epochs=5,
+            num_mini_batches=4,
+            learning_rate=1.0e-3,
+            schedule="adaptive",
+            gamma=0.99,
+            lam=0.95,
+            desired_kl=0.01,
+            max_grad_norm=1.0,
+            symmetry_cfg=SYMMETRY_CFG if ENABLE_SYMMETRY else None,
+        ),
+        wandb_project="mjlab_microduck",
+        experiment_name=f"ball_kick_{kick_foot}",
+        run_name=f"ball_kick_{kick_foot}",
+        save_interval=250,
+        num_steps_per_env=24,
+        max_iterations=10_000,
+    )
+
+
+MicroduckBallKickRlCfg = _ball_kick_rl_cfg(KICK_FOOT)
+MicroduckBallKickLeftRlCfg = _ball_kick_rl_cfg("left")
 
 
 MicroduckBallKickSeeRlCfg = dataclasses.replace(

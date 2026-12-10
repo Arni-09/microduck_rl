@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import torch
 
 import mjlab_microduck.tasks  # noqa: F401
+from mjlab_microduck import layout
 from mjlab.tasks.registry import load_env_cfg, load_rl_cfg
 from mjlab_microduck.tasks import mdp
 from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import AIM_BANK, SEE_NOISE_STAGES
@@ -77,19 +78,21 @@ class _Scene(dict):
 def test_state_bank_roundtrip_keeps_new_yaw(tmp_path):
     n = 4
     torch.manual_seed(1)
-    qpos, qvel = torch.zeros(n, 7 + 14), torch.zeros(n, 6 + 14)
+    nj = layout.N_JOINTS
+    qpos, qvel = torch.zeros(n, 7 + nj), torch.zeros(n, 6 + nj)
     yaw0 = torch.tensor([0.0, 1.0, -2.0, 3.0])
     qpos[:, 2] = 0.115
     qpos[:, 3:7] = mdp._quat_from_rpy(torch.full((n,), 0.05), torch.full((n,), -0.03), yaw0)
-    qpos[:, 7:] = torch.randn(n, 14) * 0.1
+    qpos[:, 7:] = torch.randn(n, nj) * 0.1
     qvel[:, 0], qvel[:, 1] = torch.cos(yaw0) * 0.1, torch.sin(yaw0) * 0.1   # 0.1 m/s straight ahead
-    qvel[:, 3:] = torch.randn(n, 17) * 0.2
-    robot = SimpleNamespace(find_joints=lambda pat: (list(range(14)), None))
+    qvel[:, 3:] = torch.randn(n, 3 + nj) * 0.2
+    robot = SimpleNamespace(find_joints=lambda pat: (list(range(nj)), list(layout.JOINT_NAMES)))
     scene = _Scene(robot=robot)
     scene.env_origins = torch.zeros(n, 3)
     env = SimpleNamespace(device="cpu", num_envs=n, scene=scene, sim=SimpleNamespace(data=SimpleNamespace(qpos=qpos, qvel=qvel)))
     st = mdp.robot_state_for_bank(env, torch.arange(n))
-    assert torch.allclose(st[:, 31:33], torch.tensor([0.1, 0.0]).expand(n, 2), atol=1e-6)  # yaw-frame velocity
+    assert st.shape[1] == mdp.STATE_BANK_WIDTH
+    assert torch.allclose(st[:, 2 * nj + 3:2 * nj + 5], torch.tensor([0.1, 0.0]).expand(n, 2), atol=1e-6)  # yaw-frame velocity
     path = tmp_path / "bank.pt"
     torch.save({"states": st[:1]}, path)
     new_yaw = 0.7
@@ -97,8 +100,26 @@ def test_state_bank_roundtrip_keeps_new_yaw(tmp_path):
     qpos2[:, 3:7] = mdp._quat_from_rpy(torch.zeros(n), torch.zeros(n), torch.full((n,), new_yaw))
     env.sim.data.qpos, env.sim.data.qvel = qpos2, qvel2
     mdp.reset_robot_from_state_bank(env, torch.arange(n), str(path), prob=1.0)
-    assert torch.allclose(qpos2[:, 7:], qpos[:1, 7:].expand(n, 14))
+    assert torch.allclose(qpos2[:, 7:], qpos[:1, 7:].expand(n, nj))
     r, p, y = mdp._quat_rpy(qpos2[:, 3:7])
     assert torch.allclose(y, torch.full((n,), new_yaw), atol=1e-5)
     assert torch.allclose(r, torch.full((n,), 0.05), atol=1e-5) and torch.allclose(p, torch.full((n,), -0.03), atol=1e-5)
     assert torch.allclose(qvel2[:, :2], 0.1 * torch.tensor([math.cos(new_yaw), math.sin(new_yaw)]).expand(n, 2), atol=1e-6)
+
+
+def test_legacy_state_bank_gets_a_home_mouth():
+    nl = len(layout.LEGACY_JOINT_NAMES)
+    old = torch.randn(3, mdp.LEGACY_STATE_BANK_WIDTH)
+    new = mdp.legacy_state_bank_to_layout(old)
+    assert new.shape == (3, mdp.STATE_BANK_WIDTH)
+    nj, m = layout.N_JOINTS, layout.MOUTH
+    keep = [i for i in range(nj) if i != m]
+    assert torch.equal(new[:, keep], old[:, :nl]) and torch.equal(new[:, nj:2 * nj][:, keep], old[:, nl:2 * nl])
+    assert (new[:, m] == layout.MOUTH_HOME).all() and (new[:, nj + m] == 0).all()
+    assert torch.equal(new[:, 2 * nj:], old[:, 2 * nl:])
+
+
+def test_shipped_bank_loads():
+    import os
+    st = torch.load(os.path.join(os.path.dirname(mdp.__file__), "data", "kick_handover_states.pt"))["states"]
+    assert st.shape[1] in (mdp.LEGACY_STATE_BANK_WIDTH, mdp.STATE_BANK_WIDTH)

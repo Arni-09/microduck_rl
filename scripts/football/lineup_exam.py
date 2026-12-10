@@ -35,7 +35,8 @@ APPROACH_S, SETTLE_S, KICK_S = float(os.environ.get("LINEUP_APPROACH_S", 25.0)),
 DONE_POS, DONE_YAW = float(os.environ.get("DONE_POS", 0.015)), math.radians(5)  # handover tolerance (kick exam: ~1.5 cm keeps it near-straight)
 DET_HZ, DET_LAT_STEPS = 10, 3   # --detector: frame rate, latency (3 steps = 60 ms)
 CLOSE_HEAD = (0.15, 1.15)       # Δneck_pitch, Δhead_pitch from HOME: ball 8 cm-1 m in view (camera_view.py)
-HEAD_OBS = slice(51, 53)        # actor obs: 48 proprio + twist(3) → head command [neck, head, yaw, roll]
+from mjlab_microduck import layout  # noqa: E402
+HEAD_OBS = slice(layout.OBS["head_pose"][0], layout.OBS["head_pose"][0] + 2)  # head command [neck, head, ...]: first two
 
 
 def wrap(a):
@@ -110,7 +111,7 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False, pass_deg=None
         target = mdp._pass_state(u)["target_w"].clone()
         aim = target + math.radians(aim_deg)
     obs = env.get_observations()
-    assert obs["actor"].shape[1] == 61
+    assert obs["actor"].shape[1] == layout.OBS_LEN
     if detector:
         import numpy as np
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

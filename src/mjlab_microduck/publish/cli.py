@@ -12,7 +12,7 @@
 
 Either way the repo gets `policy.onnx`, a schema-2 `manifest.json` and a README (plus `replay.mp4`
 when given `--video`, which the Hub's replay widget shows), the file is
-checked for the 61 -> 14 shape and smoke-run before anything is uploaded, and an existing
+checked for the 65 -> 15 shape (or legacy 61 -> 14) and smoke-run before anything is uploaded, and an existing
 `policy.onnx` is not overwritten without `--force`. `--dry-run` writes the repo contents to a
 local directory and stops.
 """
@@ -75,9 +75,30 @@ class PublishConfig:
     action_scale: float | None = None
     """The policy's own output scale, if it wants one. Default: the gait's."""
     entry_pose: str = "standing"
+    # Who writes the mouth servo on the robot: "robot" (the daemon, on the sound) unless this
+    # policy was trained and checked to drive the beak. Written into the ONNX on export; with
+    # --onnx it must match what the file already declares.
+    mouth: Literal["robot", "policy"] = "robot"
     """The pose the policy expects to start from."""
     twist_help: str | None = None
+    head_help: str | None = None
+    """Prose for `command.head` when the head slots mean something (a gait with a steerable head)."""
+    body_help: str | None = None
+    """Prose for `command.body` when the body slots mean something."""
+    eval_file: str | None = None
+    """A JSON object recorded as the manifest's `eval` (what was checked, in what sim, how it did)
+    and listed on the model card."""
     """Prose for `command.twist` when the slots mean something (flamingo: '[flag, side, 0]')."""
+
+    # -- training checkpoint (opt-in)
+    share_training: bool = False
+    """Also share the training checkpoint (+ its distillation teachers) as a bundle in a SEPARATE repo
+    (`share-training`, docs/training_checkpoints.md); the manifest's `training.bundle` points to it.
+    Needs a checkpoint source (--wandb-run-path or --checkpoint-file), not --onnx."""
+    training_repo: str | None = None
+    """Bundle repo. Default: `<owner of --repo>/microduck-training`."""
+    training_public: bool = False
+    """Create the bundle repo public (existing repos keep their visibility)."""
 
     # -- how
     private: bool = True
@@ -132,6 +153,7 @@ def _resolve_weights(cfg: PublishConfig, workdir: Path) -> tuple[Path, dict]:
             checkpoint_file=cfg.checkpoint_file,
             num_envs=1,
             device=cfg.device,
+            mouth=cfg.mouth,
         ),
     )
     training["task_id"] = cfg.task
@@ -140,6 +162,27 @@ def _resolve_weights(cfg: PublishConfig, workdir: Path) -> tuple[Path, dict]:
     if result.checkpoint_iteration is not None:
         training["checkpoint"] = result.checkpoint_iteration
     return result.onnx_path, training
+
+
+def _share_training(cfg: PublishConfig, onnx_path: Path, training: dict) -> str:
+    """Bundle the checkpoint this ONNX came from; returns its hf:// spec for the manifest."""
+    from mjlab_microduck.publish.training import DEFAULT_REPO_NAME, ShareConfig, share
+
+    if cfg.onnx is not None:
+        _fail("--share-training needs the checkpoint: publish with --task + --wandb-run-path/--checkpoint-file, not --onnx")
+    owner = cfg.repo.split("/", 1)[0]
+    return share(
+        ShareConfig(
+            wandb_run_path=cfg.wandb_run_path if cfg.checkpoint_file is None else None,
+            checkpoint=training.get("checkpoint"),
+            checkpoint_file=cfg.checkpoint_file,
+            task=cfg.task,
+            repo=cfg.training_repo or f"{owner}/{DEFAULT_REPO_NAME}",
+            public=cfg.training_public,
+            dry_run=cfg.dry_run,
+        ),
+        onnx_files=[(onnx_path, {"repo": cfg.repo, "file": m.POLICY_FILE})],
+    )
 
 
 def _default_name(repo: str) -> str:
@@ -159,12 +202,28 @@ def run(cfg: PublishConfig) -> int:
     try:
         onnx_path, training = _resolve_weights(cfg, workdir)
         shape = m.check_onnx(onnx_path)
-        print(f"[publish] {onnx_path.name}: {shape.obs_len} -> {shape.action_len}, ok")
+        if shape.mouth != cfg.mouth:
+            _fail(
+                f"{onnx_path.name} declares mouth {shape.mouth!r} and --mouth is {cfg.mouth!r}: "
+                "re-export with the owner you mean (the robot reads the file, not the manifest)"
+            )
+        print(f"[publish] {onnx_path.name}: {shape.obs_len} -> {shape.action_len}, mouth: {shape.mouth}, ok")
         if cfg.smoke:
             m.smoke_run_onnx(onnx_path)
             print("[publish] smoke run: finite, non-constant output")
 
-        command_help = {"twist": cfg.twist_help} if cfg.twist_help else None
+        if cfg.share_training:
+            training["bundle"] = _share_training(cfg, onnx_path, training)
+
+        helps = {"twist": cfg.twist_help, "head": cfg.head_help, "body": cfg.body_help}
+        command_help = {k: v for k, v in helps.items() if v} or None
+        evaluation = None
+        if cfg.eval_file:
+            import json
+
+            evaluation = json.loads(Path(cfg.eval_file).read_text())
+            if not isinstance(evaluation, dict):
+                _fail(f"{cfg.eval_file}: eval must be a JSON object")
         manifest = m.build_manifest(
             name=name,
             kind=cfg.kind,
@@ -178,6 +237,10 @@ def run(cfg: PublishConfig) -> int:
             slot=cfg.slot,
             command_help=command_help,
             training=training,
+            eval=evaluation,
+            obs_len=shape.obs_len,
+            action_len=shape.action_len,
+            mouth=shape.mouth,
         )
         m.validate_manifest(manifest)
 
