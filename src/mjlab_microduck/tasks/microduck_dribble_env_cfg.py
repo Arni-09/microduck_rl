@@ -74,7 +74,7 @@ from mjlab_microduck.tasks.microduck_velocity_env_cfg import (
     make_microduck_velocity_env_cfg,
 )
 from mjlab_microduck.tasks.microduck_velstand_env_cfg import _collapse_curricula_to_final
-from mjlab_microduck.tasks.symmetry import DRIBBLE_SYMMETRY_CFG, PpoWithSymmetryCfg
+from mjlab_microduck.tasks.symmetry import PpoWithSymmetryCfg
 
 # Warm start from a trained walk (see docstring) — keyed off the SAME env var
 # as mdp.py Patch 5 (forwarded into HF Jobs), so "curricula collapsed" and
@@ -262,174 +262,42 @@ MicroduckDribbleRlCfg = RslRlOnPolicyRunnerCfg(
 )
 
 
-# ── Dribble v2: follow the command, not just keep the ball ───────────────────
-# Skill exam of dribble-legs-seed1@9999 (scripts/skill_exam.py, 2026-11-22): ball kept 100%, but
-# asked 0.1 m/s → stands still, asked turn ±0.4 → +0.09 / -0.05 rad/s. The walk's tracking stds
-# forgive that: ignoring a 0.4 rad/s turn still pays exp(-0.16/0.5)=73% (std 0.707), standing at
-# 0.1 m/s pays 90% (std 0.316) — while turning risks losing the ball (episode ends).
-# Fix: strict Gaussian (the error we care about) + the old loose one (keeps a gradient far away),
-# same total weight per term so the reward mass and the regularizers' relative strength stay.
-LIN_FINE_W, LIN_FINE_STD = 1.5, 0.1
-ANG_FINE_W, ANG_FINE_STD = 1.5, 0.25
-COARSE_W = 0.5  # old std kept, weight 2.0 -> 0.5
-
-
-def make_microduck_dribble2_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    return _strict_tracking(make_microduck_dribble_env_cfg(play=play))
-
-
-def _strict_tracking(cfg: ManagerBasedRlEnvCfg) -> ManagerBasedRlEnvCfg:
-    for name, w, std in (("track_linear_velocity", LIN_FINE_W, LIN_FINE_STD),
-                         ("track_angular_velocity", ANG_FINE_W, ANG_FINE_STD)):
-        old = cfg.rewards[name]
-        cfg.rewards[name + "_coarse"] = dataclasses.replace(old, weight=COARSE_W, params=dict(old.params))
-        old.weight, old.params = w, {**old.params, "std": std}
-    return cfg
-
-
-MicroduckDribble2RlCfg = dataclasses.replace(
-    MicroduckDribbleRlCfg, experiment_name="dribble2", run_name="dribble2",
-)
-
-
-# ── Dribble v3: turn with the ball, starting from the walker ──────────────────
-# dribble2-seed1@2999 exam (2026-11-23): straight 0.1/0.2/0.3 all pass, turns ±0.4/±0.6 → ~0.
-# Its turn reward sat flat from it 300 on. v1 (warm start from walk 38250, which turns ±0.75)
-# had frozen by it 250 — ball kept by standing still — and only relearned forward walking.
-# Cause: a turn lets the ball drift sideways, and ball_proximity's 8 cm std made that cost
-# more than tracking the turn paid. Fix: v2 tracking + sideways ball std widened with the
-# commanded turn + turn range grown from ±0.15 (slow drift, small foot corrections are
-# learnable) to ±0.6. Warm start from the walker so its turning gait is the starting point.
-TURN_STAGES = [  # iteration × 24 = env steps; forward range stays 0.3 (CMD_LIN_X)
-    {"step": 0,         "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": 0.15},
-    {"step": 500 * 24,  "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": 0.3},
-    {"step": 1000 * 24, "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": 0.45},
-    {"step": 1500 * 24, "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": CMD_ANG_Z[1]},
-]
-BALL_LAT_STD_PER_TURN = 0.2  # m per rad/s: lateral std 0.08 → 0.11 at 0.15, 0.20 at 0.6
-
-
-def _add_turning(cfg, play: bool, stages: list[dict], prox_func=None) -> ManagerBasedRlEnvCfg:
-    prox = cfg.rewards["ball_proximity"]
-    prox.func = prox_func or microduck_mdp.dribble_ball_proximity_turning
-    prox.params = {**prox.params, "lat_std_per_turn": BALL_LAT_STD_PER_TURN, "command_name": "twist"}
-    if not play:
-        cfg.curriculum["turn_range"] = CurriculumTermCfg(
-            func=microduck_mdp.velocity_command_ranges_curriculum,
-            params={"command_name": "twist", "velocity_stages": stages,
-                    "forward_only": True, "update_lin_vel_y": False},
-        )
-    return cfg
-
-
-def make_microduck_dribble3_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    return _add_turning(make_microduck_dribble2_env_cfg(play=play), play, TURN_STAGES)
-
-
-MicroduckDribble3RlCfg = dataclasses.replace(
-    MicroduckDribbleRlCfg, experiment_name="dribble3", run_name="dribble3",
-)
-
-
-# ── Dribble v4 / v5: two 500-iteration probes (2026-11-24) ────────────────────
-# dribble3-seed1 (walker start + v2 strict tracking) froze for all 3000 it: every exam row 0 m/s.
-# v1 escaped the same freeze by ~it 1000 under the loose tracking; strict std 0.1 pays 2% for
-# standing when 0.2 is asked → no gradient out. Runs are now 500 it first, then continued.
-# Turn stages compressed so a 500-it check already sees ±0.3 (continuation resumes them).
-TURN_STAGES_FAST = [
+# ── Turn-gate (task id Dribble4, 2026-11-24): turn with the ball, from the walker ───────────────
+# The plain dribbler ignores turns (keeping the ball pays more than tracking). Turn-gate = v1's loose tracking
+# (a gradient while frozen) + ball proximity that pays only while the body follows the command (anti-freeze)
+# + a sideways ball std widened with the commanded turn + a turn range grown ±0.15 → ±0.6.
+# Plateaued at ~1/3 of asked turns (notebook "Dribble v4 / v5"); kept as the base of DribbleHead / DribbleDir.
+# The other turning probes (Dribble2/3/5/6/7, TurnTightGate, TurnGateSym, DribbleTruth, DribbleRate,
+# DribbleDirSlot) were removed in the 2026-12 cleanup; their code is at git tag archive/pre-cleanup.
+TURN_STAGES_FAST = [  # iteration × 24 = env steps; forward range stays 0.3 (CMD_LIN_X)
     {"step": 0,        "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": 0.15},
     {"step": 250 * 24, "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": 0.3},
     {"step": 500 * 24, "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": 0.45},
     {"step": 750 * 24, "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": CMD_ANG_Z[1]},
 ]
-
-
-def _probe(cfg, play: bool, prox_func=None) -> ManagerBasedRlEnvCfg:
-    # Always warm-started, then continued in 500-it chunks WITHOUT MICRODUCK_WARM_START (resume):
-    # pin the inherited walk curricula to final here too, or a continuation would re-run them
-    # from their early stages at the restored step counter. Idempotent with the warm-start pin.
-    if not play:
-        _collapse_curricula_to_final(cfg)
-    return _add_turning(cfg, play, TURN_STAGES_FAST, prox_func)
+BALL_LAT_STD_PER_TURN = 0.2  # m per rad/s: lateral std 0.08 → 0.11 at 0.15, 0.20 at 0.6
 
 
 def make_microduck_dribble4_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    """From the walker: v1's loose tracking (gradient while frozen) + turning changes +
-    ball proximity that pays only while the body follows the command (anti-freeze)."""
-    return _probe(make_microduck_dribble_env_cfg(play=play), play, microduck_mdp.dribble_ball_proximity_following)
-
-
-def make_microduck_dribble5_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    """From dribble2-seed1@2999 (already dribbles straight at 0.1-0.3): v2 + turning changes."""
-    return _probe(make_microduck_dribble2_env_cfg(play=play), play)
-
-
-def make_microduck_dribble6_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    """v5 + v4's following gate: from dribble2@2999, ignoring a turn now costs ball reward."""
-    return _probe(make_microduck_dribble2_env_cfg(play=play), play, microduck_mdp.dribble_ball_proximity_following)
+    """Turn-gate: from the walker, loose tracking + turning + ball proximity gated on following the command."""
+    cfg = make_microduck_dribble_env_cfg(play=play)
+    prox = cfg.rewards["ball_proximity"]
+    prox.func = microduck_mdp.dribble_ball_proximity_following
+    prox.params = {**prox.params, "lat_std_per_turn": BALL_LAT_STD_PER_TURN, "command_name": "twist"}
+    if not play:
+        # Always warm-started, then continued WITHOUT MICRODUCK_WARM_START (resume): pin the inherited walk
+        # curricula to final here too, or a continuation would re-run them at the restored step counter.
+        _collapse_curricula_to_final(cfg)
+        cfg.curriculum["turn_range"] = CurriculumTermCfg(
+            func=microduck_mdp.velocity_command_ranges_curriculum,
+            params={"command_name": "twist", "velocity_stages": TURN_STAGES_FAST,
+                    "forward_only": True, "update_lin_vel_y": False},
+        )
+    return cfg
 
 
 MicroduckDribble4RlCfg = dataclasses.replace(
     MicroduckDribbleRlCfg, experiment_name="dribble4", run_name="dribble4", max_iterations=500,
-)
-MicroduckDribble5RlCfg = dataclasses.replace(
-    MicroduckDribbleRlCfg, experiment_name="dribble5", run_name="dribble5", max_iterations=500,
-)
-def make_microduck_dribble7_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    """v4 + v2's strict tracking, turn range at full ±0.6 from step 0. Warm start from
-    dribble4-walk-seed1-c2@998, which already moves and turns ~1/3 of asked under v1's loose
-    tracking (ignoring a 0.4 rad/s turn still pays 73% there). Strict froze v3 only because
-    that start was frozen; v2 showed it sharpens a dribbler that already moves."""
-    cfg = _strict_tracking(make_microduck_dribble4_env_cfg(play=play))
-    if not play:
-        cfg.curriculum["turn_range"].params["velocity_stages"] = [{**TURN_STAGES_FAST[-1], "step": 0}]
-    return cfg
-
-
-MicroduckDribble7RlCfg = dataclasses.replace(
-    MicroduckDribbleRlCfg, experiment_name="dribble7", run_name="dribble7", max_iterations=500,
-)
-
-
-# Tight following gate (was "v8"): dribble4's recipe, but ball_proximity pays almost nothing unless the body follows
-# the command. With dribble4's gate (lin_std 0.2, ang_std 0.5) ignoring a 0.4 rad/s turn still pays 53% and standing
-# at 0.1 m/s 78%; dribble4 plateaued at ~1/3 of asked turns and stands at 0.1. Here: ignore 0.4 turn → 2%, stand at
-# 0.1 → 37%. Separate strict tracking terms (dribble7) didn't help: they are small next to the ball rewards.
-TIGHT_GATE = {"lin_std": 0.1, "ang_std": 0.2}
-
-
-def make_microduck_dribble_turn_tightgate_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    cfg = make_microduck_dribble4_env_cfg(play=play)
-    prox = cfg.rewards["ball_proximity"]
-    prox.params = {**prox.params, **TIGHT_GATE}
-    if not play:
-        cfg.curriculum["turn_range"].params["velocity_stages"] = [{**TURN_STAGES_FAST[-1], "step": 0}]
-    return cfg
-
-
-MicroduckDribbleTurnTightGateRlCfg = dataclasses.replace(
-    MicroduckDribbleRlCfg, experiment_name="dribble_turn_tightgate", run_name="dribble_turn_tightgate", max_iterations=500,
-)
-MicroduckDribble6RlCfg = dataclasses.replace(
-    MicroduckDribbleRlCfg, experiment_name="dribble6", run_name="dribble6", max_iterations=500,
-)
-
-
-# Turn-gate + mirror symmetry. Every dribbler since dribble4 turns right more than left (turn-gate@1497 at ±0.4:
-# +0.13 / -0.18; dribble7 lost left turns almost completely) and symmetry was off ("ball obs not in the mirror table").
-# ONE change vs continuing turn-gate: the mirror loss (walk's coefficient) with the ball's y negated. Turn range at its
-# final ±0.6 from step 0 = where turn-gate-c3 already was (warm start would otherwise restart it at ±0.15).
-def make_microduck_dribble_turngate_sym_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    cfg = make_microduck_dribble4_env_cfg(play=play)
-    if not play:
-        cfg.curriculum["turn_range"].params["velocity_stages"] = [{**TURN_STAGES_FAST[-1], "step": 0}]
-    return cfg
-
-
-MicroduckDribbleTurnGateSymRlCfg = dataclasses.replace(
-    MicroduckDribbleRlCfg, experiment_name="dribble_turngate_sym", run_name="dribble_turngate_sym",
-    max_iterations=500,
-    algorithm=dataclasses.replace(MicroduckDribbleRlCfg.algorithm, symmetry_cfg=DRIBBLE_SYMMETRY_CFG),
 )
 
 
@@ -481,24 +349,6 @@ MicroduckDribbleHeadRlCfg = dataclasses.replace(
     MicroduckDribbleRlCfg, experiment_name="dribble_head", run_name="dribble_head", max_iterations=500,
 )
 
-
-# ── Dribble with ground-truth ball (2026-11-27): is turning limited by perception or by control? ─────
-# Six dribble setups plateau at ~0.15 rad/s turning, all seeing the ball through a camera model (noise,
-# dropout, 40–100 ms lag, stale when out of view). A/B against dribble4's own run (walk 38250 → turn-gate):
-# same start, rewards, gate, head target and turn schedule; ONE change: the actor gets the true ball position
-# every step, and the camera-only ball_visible reward goes. Not a warm start from turn-gate: free head showed
-# a dribbler's turning habit survives a changed setup. Compare at the same iteration (dribble4 @998 / @1497).
-# Turns better → perception was the limit; same ~0.15 → the limit is control/reward, not seeing.
-def make_microduck_dribble_truth_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    cfg = make_microduck_dribble4_env_cfg(play=play)
-    cfg.observations["actor"].terms["head_command"] = ObservationTermCfg(func=microduck_mdp.dribble_ball_obs_truth)
-    cfg.rewards.pop("ball_visible")
-    return cfg
-
-
-MicroduckDribbleTruthRlCfg = dataclasses.replace(
-    MicroduckDribbleRlCfg, experiment_name="dribble_truth", run_name="dribble_truth", max_iterations=500,
-)
 
 
 # ── Dribble toward a world direction (DribbleBot-style), 2026-12-03 ──────────
@@ -554,54 +404,4 @@ def make_microduck_dribble_dir_env_cfg(play: bool = False) -> ManagerBasedRlEnvC
 
 MicroduckDribbleDirRlCfg = dataclasses.replace(
     MicroduckDribbleRlCfg, experiment_name="dribble_dir", run_name="dribble_dir", max_iterations=500,
-)
-
-
-# ── Ablation: turn-RATE command with everything else as DribbleDir v2 (2026-12-04) ─────────────
-# DribbleDir turns 180° with the ball in ~4 s; every turn-rate dribbler stayed at ~0.1–0.15 rad/s. Which part did
-# it? This arm keeps the relative (turn-rate) command of dribble-head and copies every other DribbleDir v2 setting:
-# same start (dribble-head c2@750), seed, 500 it, rewards (functions and weights), targets held 8–12 s, speed
-# 0.1–0.3, ball lost at 1.0 m, turn-in-place share 5% (≈ DribbleDir's share of time spent facing >90° away).
-# Turn range ±0.6 → ±0.8 (it 150) → ±1.0 (it 300), paced like DribbleDir's ±45° → ±90° → ±180° and topping out
-# at its heading clip (1.0 rad/s). The ball reward is the usual yaw-frame one: under a rate command the commanded
-# ball direction IS the robot's own heading, so it already pays the full goal (there is no world goal to point at).
-# Same exam as DribbleDir (dribble_dir_exam: its heading-error encoding works as an outer P-controller for any
-# twist policy, like the baseline) + skill_exam dribble_head (constant turn-rate rows).
-DRIBBLE_RATE_STAGES = [
-    {"step": 0,        "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": 0.6},
-    {"step": 150 * 24, "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": 0.8},
-    {"step": 300 * 24, "lin_vel_range": CMD_LIN_X[1], "ang_vel_range": BALL_DIR_HEADING_CLIP},
-]
-
-
-def make_microduck_dribble_rate_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    cfg = make_microduck_dribble_head_env_cfg(play=play)
-    tw = cfg.commands["twist"]
-    tw.resampling_time_range = BALL_DIR_RESAMPLE_S
-    tw.ranges.lin_vel_x = BALL_DIR_SPEED
-    tw.ranges.ang_vel_z = (-BALL_DIR_HEADING_CLIP, BALL_DIR_HEADING_CLIP) if play else (-0.6, 0.6)
-    if not play:
-        params = cfg.curriculum["turn_range"].params
-        params["velocity_stages"] = DRIBBLE_RATE_STAGES
-        params["lin_vel_min"] = BALL_DIR_SPEED[0]
-    cfg.terminations["ball_lost"].params["max_dist"] = BALL_DIR_LOST_DIST
-    return cfg
-
-
-MicroduckDribbleRateRlCfg = dataclasses.replace(
-    MicroduckDribbleRlCfg, experiment_name="dribble_rate", run_name="dribble_rate", max_iterations=500,
-)
-
-
-# ── Ablation: DribbleDir v2 but the ball reward reads the scaled twist slot (the v1 draft's reward) ───────────
-# The other half of "absolute heading or the new reward?": world-fixed goal kept, ONE change — while facing away
-# the ball reward asks for a still ball again (pays 2.0 for parking it during a turn), as in commit 3de43e61.
-def make_microduck_dribble_dir_slot_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    cfg = make_microduck_dribble_dir_env_cfg(play=play)
-    cfg.rewards["ball_velocity"].func = microduck_mdp.dribble_ball_velocity_tracking
-    return cfg
-
-
-MicroduckDribbleDirSlotRlCfg = dataclasses.replace(
-    MicroduckDribbleRlCfg, experiment_name="dribble_dir_slot", run_name="dribble_dir_slot", max_iterations=500,
 )

@@ -1,4 +1,4 @@
-"""WalkSpeed tasks: the strict-instant one (failed run on record) and the averaged-forward-speed one."""
+"""WalkSpeedAvgVx: the walker + a strict term on the averaged forward speed."""
 import math
 
 import pytest
@@ -9,29 +9,14 @@ from mjlab.tasks.registry import load_env_cfg
 from mjlab_microduck.tasks import mdp
 
 WALK = "Mjlab-Velocity-Flat-MicroDuck"
-STRICT_INSTANT = "Mjlab-WalkSpeed-Flat-MicroDuck"
 AVG_VX = "Mjlab-WalkSpeedAvgVx-Flat-MicroDuck"
 
 
-def test_strict_instant_plus_loose_linear_tracking():
-    old, new = load_env_cfg(WALK).rewards, load_env_cfg(STRICT_INSTANT).rewards
-    fine, coarse = new["track_linear_velocity"], new["track_linear_velocity_coarse"]
-    assert fine.func is coarse.func is old["track_linear_velocity"].func
-    assert fine.params["std"] < coarse.params["std"] == old["track_linear_velocity"].params["std"]
-    assert fine.weight > 0 and coarse.weight > 0
-    assert abs(fine.weight + coarse.weight - old["track_linear_velocity"].weight) < 1e-9  # same reward mass
-    stand_at_01 = fine.weight * math.exp(-(0.1 / fine.params["std"]) ** 2)
-    assert stand_at_01 < 0.4 * fine.weight  # exp(-1) = 0.37
-
-
-@pytest.mark.parametrize("task,added", [(STRICT_INSTANT, "track_linear_velocity_coarse"), (AVG_VX, "track_lin_vel_x_avg")])
-def test_everything_else_is_the_walkers(task, added):
-    old, new = load_env_cfg(WALK), load_env_cfg(task)
-    assert set(new.rewards) - set(old.rewards) == {added}
-    changed = {"track_linear_velocity"} if task == STRICT_INSTANT else set()
+def test_everything_else_is_the_walkers():
+    old, new = load_env_cfg(WALK), load_env_cfg(AVG_VX)
+    assert set(new.rewards) - set(old.rewards) == {"track_lin_vel_x_avg"}
     for name, term in old.rewards.items():
-        if name not in changed:
-            assert new.rewards[name].weight == term.weight and new.rewards[name].params == term.params, name
+        assert new.rewards[name].weight == term.weight and new.rewards[name].params == term.params, name
     assert new.commands["twist"].ranges.lin_vel_x == old.commands["twist"].ranges.lin_vel_x
     assert new.commands["twist"].ranges.ang_vel_z == old.commands["twist"].ranges.ang_vel_z
     assert set(new.observations) == set(old.observations)  # 61D actor obs shared across the family

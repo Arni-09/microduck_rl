@@ -3687,11 +3687,8 @@ def velocity_command_ranges_curriculum(
     update_lin_vel_y: bool = True,
     update_ang_vel_z: bool = True,
     forward_only: bool = False,
-    lin_vel_min: float = 0.0,
 ) -> torch.Tensor:
     """Update velocity command ranges based on training progress.
-
-    forward_only: lin_vel_x = (lin_vel_min, stage max) instead of (-max, max).
 
     Gradually increases the commanded velocity ranges to allow the robot to learn
     higher speeds progressively. Starts with smaller ranges for stable learning,
@@ -3732,7 +3729,7 @@ def velocity_command_ranges_curriculum(
 
     # Update command ranges
     if forward_only:
-        cfg.ranges.lin_vel_x = (lin_vel_min, current_lin_vel)
+        cfg.ranges.lin_vel_x = (0.0, current_lin_vel)
     else:
         cfg.ranges.lin_vel_x = (-current_lin_vel, current_lin_vel)
     if update_lin_vel_y:
@@ -4893,11 +4890,8 @@ def skating_air_time_reward(
     threshold_min: float = 0.05,
     threshold_max: float = 0.4,
     vel_gate_ref: float = 0.0,
-    rolling_gate: bool = False,
 ) -> torch.Tensor:
     """Reward feet air time only when pushing (cmd_x > 0).
-
-    ``rolling_gate``: pay only while the grounded skate ROLLS (see _stance_rolling).
 
     Encourages the robot to lift each foot during the recovery phase of the
     skating stroke rather than dragging it on the ground.
@@ -4921,8 +4915,6 @@ def skating_air_time_reward(
     gate = _forward_progress_gate(env, vel_gate_ref)
     if gate is not None:
         reward = reward * gate
-    if rolling_gate:
-        reward = reward * _stance_rolling(env, sensor_name)
     return reward
 
 
@@ -4939,88 +4931,14 @@ def _forward_progress_gate(env: ManagerBasedRlEnv, v_ref: float) -> torch.Tensor
     return (v_fwd.clamp(min=0.0) / v_ref).clamp(max=1.0)
 
 
-SKATE_WHEEL_RADIUS = 0.0175  # m, same as wheel_speed_reward
-
-
-def _skate_rim_speed(env: ManagerBasedRlEnv) -> torch.Tensor:
-    """(N, 2) signed rim speed of each skate [left, right] = mean wheel ω · r (+ = forward)."""
-    asset: Entity = env.scene["robot"]
-    if not hasattr(env, "_skate_wheel_ids"):
-        env._skate_wheel_ids = [[asset.find_joints(f"passive_{s}{p}_?wheel")[0][0] for p in "FR"]
-                                for s in "LR"]
-    v = asset.data.joint_vel
-    return torch.stack([v[:, ids].mean(dim=1) for ids in env._skate_wheel_ids], dim=1) * SKATE_WHEEL_RADIUS
-
-
-def _skate_grounded(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
-    """(N, 2) bool [left, right] skate on the floor (feet_ground_contact order: ankle_l, ankle_r)."""
-    return env.scene[sensor_name].data.current_contact_time > 0.0
-
-
-def _stance_rolling(env: ManagerBasedRlEnv, sensor_name: str, v_min: float = 0.1) -> torch.Tensor:
-    """0..1: how well every grounded skate ROLLS = rim speed / body forward speed, capped at 1.
-
-    1 = the skate under the robot rolls along with it (skating); 0 = it is planted while
-    the body moves over it (walking on wheels). 0 when no skate is down. Body speed is
-    floored at ``v_min`` so a robot standing still with still wheels reads 0, not 0/0.
-    """
-    c = _skate_grounded(env, sensor_name)
-    rim = _skate_rim_speed(env).clamp(min=0.0)
-    v_body = env.scene["robot"].data.root_link_lin_vel_b[:, 0].clamp(min=v_min)
-    frac = (rim / v_body[:, None]).clamp(max=1.0)
-    frac = torch.where(c, frac, torch.ones_like(frac))  # skates in the air don't count
-    return frac.min(dim=1).values * c.any(dim=1).float()
-
-
-def wheel_roll_tracking_reward(
-    env: ManagerBasedRlEnv,
-    command_name: str,
-    sensor_name: str,
-    std: float = 0.25,
-) -> torch.Tensor:
-    """Track the commanded speed (cmd_x, m/s) with the wheels that TOUCH THE FLOOR.
-
-    exp(-(cmd_x - v_wheel)² / std²), v_wheel = rim speed of the grounded skate that rolls
-    fastest (0 if none is down). From Marot et al. 2026 (inline-skating humanoid): without
-    it the robot "learns to step or shuffle on the wheels instead of gliding". Unlike
-    wheel_speed_reward (all 4 wheels, contact-blind, throttle-scaled) a lifted, freely
-    spinning wheel earns nothing, and cmd_x is a target speed, not a throttle: cmd 0 pays
-    for standing still, cmd 0.3 for rolling at 0.3 m/s.
-    """
-    rim = torch.where(_skate_grounded(env, sensor_name), _skate_rim_speed(env), 0.0)
-    v_wheel = torch.gather(rim, 1, rim.abs().argmax(dim=1, keepdim=True)).squeeze(1)
-    cmd_x = env.command_manager.get_command(command_name)[:, 0]
-    return torch.exp(-(cmd_x - v_wheel).square() / std**2)
-
-
-def wheel_slip_cost(
-    env: ManagerBasedRlEnv,
-    sensor_name: str,
-    site_names: tuple = ("left_foot", "right_foot"),
-) -> torch.Tensor:
-    """>= 0 cost (NEGATIVE weight): a grounded skate moving over the floor faster than its
-    wheels roll is sliding or scuffing sideways. Σ_grounded (|v_skate| - |v_rim|)₊².
-    The SKATER paper's axial-slip idea: without it, "stepping-like lift-off" appeared."""
-    asset: Entity = env.scene["robot"]
-    if not hasattr(env, "_skate_site_ids"):
-        env._skate_site_ids = asset.find_sites(site_names)[0]
-    v_skate = asset.data.site_lin_vel_w[:, env._skate_site_ids, :2].norm(dim=-1)
-    slip = (v_skate - _skate_rim_speed(env).abs()).clamp(min=0.0)
-    return (slip.square() * _skate_grounded(env, sensor_name).float()).sum(dim=1)
-
-
 def single_support_reward(
     env: ManagerBasedRlEnv,
     sensor_name: str,
     command_name: str,
     vel_gate_ref: float = 0.0,
     double_penalty: float = 0.25,
-    rolling_gate: bool = False,
 ) -> torch.Tensor:
     """Reward single-support (a skating stride), mildly discourage the swizzle.
-
-    ``rolling_gate``: pay single support only while the stance skate ROLLS
-    (see _stance_rolling) — without it, walking on a planted skate pays the same.
 
     Real skating is a STRIDE: push off one blade while the other swings, i.e.
     single support that alternates left/right. A symmetric swizzle keeps BOTH
@@ -5053,8 +4971,6 @@ def single_support_reward(
     gate = _forward_progress_gate(env, vel_gate_ref)
     if gate is not None:
         single_r = single_r * gate
-    if rolling_gate:
-        single_r = single_r * _stance_rolling(env, sensor_name)
     return single_r - double_penalty * double * cmd_x
 
 
@@ -5067,8 +4983,6 @@ def glide_reward(
     asset_cfg: SceneEntityCfg = SceneEntityCfg(
         "robot", joint_names=(r".*(hip|knee|ankle).*",)
     ),
-    stance_leg_only: bool = False,
-    rolling_gate: bool = False,
 ) -> torch.Tensor:
     """Reward the GLIDE phase of a stride: coast on ONE blade with quiet legs.
 
@@ -5098,26 +5012,14 @@ def glide_reward(
         forward_gate = torch.ones(env.num_envs, device=env.device)
 
     asset: Entity = env.scene[asset_cfg.name]
-    if stance_leg_only:
-        # Only the leg standing on the ground must be quiet: the free leg HAS to swing
-        # back for the next stroke, so "all legs still" (the default) can never pay.
-        if not hasattr(env, "_glide_leg_ids"):
-            env._glide_leg_ids = [asset.find_joints(rf"{s}_(hip_yaw|hip_roll|hip_pitch|knee|ankle)$")[0]
-                                  for s in ("left", "right")]
-        sq = [torch.sum(torch.square(asset.data.joint_vel[:, ids]), dim=1) for ids in env._glide_leg_ids]
-        joint_vel_sq = torch.where(contact_time[:, 0] > 0.0, sq[0], sq[1])
-    else:
-        joint_vel_sq = torch.sum(
-            torch.square(asset.data.joint_vel[:, asset_cfg.joint_ids]), dim=1
-        )
+    joint_vel_sq = torch.sum(
+        torch.square(asset.data.joint_vel[:, asset_cfg.joint_ids]), dim=1
+    )
     stillness = torch.exp(-joint_vel_sq / stillness_std ** 2)
 
     cmd_x = env.command_manager.get_command(command_name)[:, 0]
     active = (cmd_x >= 0.0).float()
-    r = single * forward_gate * stillness * active
-    if rolling_gate:
-        r = r * _stance_rolling(env, sensor_name)
-    return r
+    return single * forward_gate * stillness * active
 
 
 def leg_symmetry_reward(

@@ -28,9 +28,7 @@ from .microduck_velocity_env_cfg import (
     MicroduckRlCfg,
 )
 from .microduck_velocity_speed_env_cfg import (
-    make_microduck_velocity_speed_env_cfg,
     make_microduck_velocity_speed_avgvx_env_cfg,
-    MicroduckWalkSpeedRlCfg,
     MicroduckWalkSpeedAvgVxRlCfg,
 )
 from .microduck_standup_env_cfg import (
@@ -57,33 +55,13 @@ from .microduck_ball_kick_env_cfg import (
 from .microduck_pass_env_cfg import make_microduck_pass_env_cfg, MicroduckPassRlCfg
 from .microduck_dribble_env_cfg import (
     make_microduck_dribble_env_cfg,
-    make_microduck_dribble2_env_cfg,
-    make_microduck_dribble3_env_cfg,
     make_microduck_dribble4_env_cfg,
-    make_microduck_dribble5_env_cfg,
-    make_microduck_dribble6_env_cfg,
-    make_microduck_dribble7_env_cfg,
-    make_microduck_dribble_turn_tightgate_env_cfg,
-    MicroduckDribble2RlCfg,
-    MicroduckDribble3RlCfg,
-    MicroduckDribble4RlCfg,
-    MicroduckDribble5RlCfg,
-    MicroduckDribble6RlCfg,
-    MicroduckDribble7RlCfg,
-    MicroduckDribbleTurnTightGateRlCfg,
-    MicroduckDribbleTurnGateSymRlCfg,
-    make_microduck_dribble_turngate_sym_env_cfg,
     make_microduck_dribble_head_env_cfg,
     make_microduck_dribble_dir_env_cfg,
-    MicroduckDribbleDirRlCfg,
-    make_microduck_dribble_rate_env_cfg,
-    MicroduckDribbleRateRlCfg,
-    make_microduck_dribble_dir_slot_env_cfg,
-    MicroduckDribbleDirSlotRlCfg,
-    make_microduck_dribble_truth_env_cfg,
-    MicroduckDribbleTruthRlCfg,
-    MicroduckDribbleHeadRlCfg,
     MicroduckDribbleRlCfg,
+    MicroduckDribble4RlCfg,
+    MicroduckDribbleHeadRlCfg,
+    MicroduckDribbleDirRlCfg,
 )
 from .microduck_sitstand_env_cfg import (
     make_microduck_sitstand_env_cfg,
@@ -96,14 +74,6 @@ from .microduck_velocity_rollers_env_cfg import (
 from .microduck_velocity_swizzle_env_cfg import (
     make_microduck_velocity_swizzle_env_cfg,
     MicroduckSwizzleRlCfg,
-)
-from .microduck_velocity_skate_speed_env_cfg import (
-    make_microduck_velocity_stride2_env_cfg,
-    make_microduck_velocity_swizzle_speed_env_cfg,
-    make_microduck_velocity_swizzle_speed2_env_cfg,
-    MicroduckStride2RlCfg,
-    MicroduckSwizzleSpeedRlCfg,
-    MicroduckSwizzleSpeed2RlCfg,
 )
 from .microduck_roller_crouch_env_cfg import (
     make_microduck_roller_crouch_env_cfg,
@@ -136,14 +106,6 @@ register_mjlab_task(
     runner_cls=MicroduckOnPolicyRunner,
 )
 
-# Walker speed fine-tune, strict-INSTANT linear tracking (run walkspeed-seed1: FAILED, ~40% slower).
-register_mjlab_task(
-    task_id="Mjlab-WalkSpeed-Flat-MicroDuck",
-    env_cfg=make_microduck_velocity_speed_env_cfg(),
-    play_env_cfg=make_microduck_velocity_speed_env_cfg(play=True),
-    rl_cfg=MicroduckWalkSpeedRlCfg,
-    runner_cls=MicroduckOnPolicyRunner,
-)
 # Walker speed fine-tune, walker's reward + strict term on the AVERAGED forward speed.
 register_mjlab_task(
     task_id="Mjlab-WalkSpeedAvgVx-Flat-MicroDuck",
@@ -268,51 +230,12 @@ register_mjlab_task(
     runner_cls=MicroduckOnPolicyRunner,
 )
 
-# Dribble v2 — same task, strict + loose speed/turn tracking (the v1 dribbler ignored turns).
+# Turn-gate (historical id Dribble4): turning + ball reward gated on following the command; base of DribbleHead / DribbleDir.
 register_mjlab_task(
-    task_id="Mjlab-Dribble2-Flat-MicroDuck",
-    env_cfg=make_microduck_dribble2_env_cfg(),
-    play_env_cfg=make_microduck_dribble2_env_cfg(play=True),
-    rl_cfg=MicroduckDribble2RlCfg,
-    runner_cls=MicroduckOnPolicyRunner,
-)
-
-# Dribble v3 — v2 + turn-widened ball std + turn-range curriculum, warm start from the walker.
-register_mjlab_task(
-    task_id="Mjlab-Dribble3-Flat-MicroDuck",
-    env_cfg=make_microduck_dribble3_env_cfg(),
-    play_env_cfg=make_microduck_dribble3_env_cfg(play=True),
-    rl_cfg=MicroduckDribble3RlCfg,
-    runner_cls=MicroduckOnPolicyRunner,
-)
-
-# Dribble v4 (from the walker, anti-freeze), v5 (from dribble v2), v6 (v5 + following gate), v7 (v4 + strict tracking) — turning probes.
-for _v, _make, _rl in ((4, make_microduck_dribble4_env_cfg, MicroduckDribble4RlCfg),
-                       (5, make_microduck_dribble5_env_cfg, MicroduckDribble5RlCfg),
-                       (6, make_microduck_dribble6_env_cfg, MicroduckDribble6RlCfg),
-                       (7, make_microduck_dribble7_env_cfg, MicroduckDribble7RlCfg)):
-    register_mjlab_task(
-        task_id=f"Mjlab-Dribble{_v}-Flat-MicroDuck",
-        env_cfg=_make(),
-        play_env_cfg=_make(play=True),
-        rl_cfg=_rl,
-        runner_cls=MicroduckOnPolicyRunner,
-    )
-
-# Dribble with turning, tight following gate (from dribble4 / "turn-gate" @1497).
-register_mjlab_task(
-    task_id="Mjlab-DribbleTurnTightGate-Flat-MicroDuck",
-    env_cfg=make_microduck_dribble_turn_tightgate_env_cfg(),
-    play_env_cfg=make_microduck_dribble_turn_tightgate_env_cfg(play=True),
-    rl_cfg=MicroduckDribbleTurnTightGateRlCfg,
-    runner_cls=MicroduckOnPolicyRunner,
-)
-
-register_mjlab_task(
-    task_id="Mjlab-DribbleTurnGateSym-Flat-MicroDuck",
-    env_cfg=make_microduck_dribble_turngate_sym_env_cfg(),
-    play_env_cfg=make_microduck_dribble_turngate_sym_env_cfg(play=True),
-    rl_cfg=MicroduckDribbleTurnGateSymRlCfg,
+    task_id="Mjlab-Dribble4-Flat-MicroDuck",
+    env_cfg=make_microduck_dribble4_env_cfg(),
+    play_env_cfg=make_microduck_dribble4_env_cfg(play=True),
+    rl_cfg=MicroduckDribble4RlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
@@ -331,31 +254,6 @@ register_mjlab_task(
     env_cfg=make_microduck_dribble_dir_env_cfg(),
     play_env_cfg=make_microduck_dribble_dir_env_cfg(play=True),
     rl_cfg=MicroduckDribbleDirRlCfg,
-    runner_cls=MicroduckOnPolicyRunner,
-)
-
-# Ablations of DribbleDir: turn-rate command with DribbleDir's other settings / DribbleDir with the slot ball reward.
-register_mjlab_task(
-    task_id="Mjlab-DribbleRate-Flat-MicroDuck",
-    env_cfg=make_microduck_dribble_rate_env_cfg(),
-    play_env_cfg=make_microduck_dribble_rate_env_cfg(play=True),
-    rl_cfg=MicroduckDribbleRateRlCfg,
-    runner_cls=MicroduckOnPolicyRunner,
-)
-register_mjlab_task(
-    task_id="Mjlab-DribbleDirSlot-Flat-MicroDuck",
-    env_cfg=make_microduck_dribble_dir_slot_env_cfg(),
-    play_env_cfg=make_microduck_dribble_dir_slot_env_cfg(play=True),
-    rl_cfg=MicroduckDribbleDirSlotRlCfg,
-    runner_cls=MicroduckOnPolicyRunner,
-)
-
-# Dribble with the true ball position as input (perception vs control diagnostic, from turn-gate @1497).
-register_mjlab_task(
-    task_id="Mjlab-DribbleTruth-Flat-MicroDuck",
-    env_cfg=make_microduck_dribble_truth_env_cfg(),
-    play_env_cfg=make_microduck_dribble_truth_env_cfg(play=True),
-    rl_cfg=MicroduckDribbleTruthRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
@@ -382,30 +280,6 @@ register_mjlab_task(
     env_cfg=make_microduck_velocity_swizzle_env_cfg(),
     play_env_cfg=make_microduck_velocity_swizzle_env_cfg(play=True),
     rl_cfg=MicroduckSwizzleRlCfg,
-    runner_cls=MicroduckOnPolicyRunner,
-)
-
-# Skates with a TARGET-SPEED command (not throttle) and contact-gated wheel rewards.
-register_mjlab_task(
-    task_id="Mjlab-Velocity-SwizzleSpeed-MicroDuck",
-    env_cfg=make_microduck_velocity_swizzle_speed_env_cfg(),
-    play_env_cfg=make_microduck_velocity_swizzle_speed_env_cfg(play=True),
-    rl_cfg=MicroduckSwizzleSpeedRlCfg,
-    runner_cls=MicroduckOnPolicyRunner,
-)
-# Same, second try: strict + coarse speed reward, small speed steps (warm start from it 1750).
-register_mjlab_task(
-    task_id="Mjlab-Velocity-SwizzleSpeed2-MicroDuck",
-    env_cfg=make_microduck_velocity_swizzle_speed2_env_cfg(),
-    play_env_cfg=make_microduck_velocity_swizzle_speed2_env_cfg(play=True),
-    rl_cfg=MicroduckSwizzleSpeed2RlCfg,
-    runner_cls=MicroduckOnPolicyRunner,
-)
-register_mjlab_task(
-    task_id="Mjlab-Velocity-Stride2-MicroDuck",
-    env_cfg=make_microduck_velocity_stride2_env_cfg(),
-    play_env_cfg=make_microduck_velocity_stride2_env_cfg(play=True),
-    rl_cfg=MicroduckStride2RlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
