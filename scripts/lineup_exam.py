@@ -24,12 +24,14 @@ import math
 import os
 import sys
 
-N = 64
+N = int(os.environ.get("LINEUP_N", 64))
+SEED = int(os.environ.get("LINEUP_SEED", 0))
+RECORD = os.environ.get("RECORD_HANDOVER")
 R_ORBIT = 0.25            # m, orbit radius around the ball
 KICK_SPOT = (0.09, -0.042)  # ball centre in the robot yaw frame for the right-foot kick (ball_kick cfg)
 V_MAX, VY_MAX, W_MAX = 0.25, 0.1, 0.6
 VX_MIN, VY_MIN, WZ_MIN = 0.1, 0.08, 0.25  # command floors (walker dead zone)
-APPROACH_S, SETTLE_S, KICK_S = 25.0, 1.0, 3.0
+APPROACH_S, SETTLE_S, KICK_S = float(os.environ.get("LINEUP_APPROACH_S", 25.0)), 1.0, 3.0
 DONE_POS, DONE_YAW = float(os.environ.get("DONE_POS", 0.015)), math.radians(5)  # handover tolerance (kick exam: ~1.5 cm keeps it near-straight)
 DET_HZ, DET_LAT_STEPS = 10, 3   # --detector: frame rate, latency (3 steps = 60 ms)
 CLOSE_HEAD = (0.15, 1.15)       # Δneck_pitch, Δhead_pitch from HOME: ball 8 cm-1 m in view (camera_view.py)
@@ -50,7 +52,7 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False, pass_deg=None
     from mjlab_microduck.tasks import mdp
     from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import make_microduck_ball_kick_env_cfg
 
-    g = torch.Generator().manual_seed(0)
+    g = torch.Generator().manual_seed(SEED)
     dist = 0.4 + 0.6 * torch.rand(N, generator=g)
     bearing = (torch.rand(N, generator=g) * 2 - 1) * math.pi
     target = (torch.rand(N, generator=g) * 2 - 1) * math.pi  # world-frame target direction
@@ -103,7 +105,7 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False, pass_deg=None
         fr, gid = u.sim.model.geom_friction, ball.indexing.geom_ids[0]
         assert fr.dim() == 3, "geom_friction not per-env"
         fr[:, gid, 2] = torch.empty(N).uniform_(mdp.PASS_ROLL_MU[0], mdp.PASS_ROLL_MU[-1], generator=g)
-    u.reset(seed=0)
+    u.reset(seed=SEED)
     if pass_deg is not None:
         target = mdp._pass_state(u)["target_w"].clone()
         aim = target + math.radians(aim_deg)
@@ -135,6 +137,7 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False, pass_deg=None
     ball_at_kick = torch.zeros(N, 2)
     gx, gy = torch.cos(aim), torch.sin(aim)
     steps = int((APPROACH_S + SETTLE_S + KICK_S) * 50)
+    bank = []  # RECORD_HANDOVER: robot states handed to the kick
     with torch.inference_mode():
         for t in range(steps):
             p = robot.data.root_link_pos_w[:, :2]
@@ -216,6 +219,12 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False, pass_deg=None
             push = torch.where(to_kick, (b - ball0).norm(dim=1), push)
             ball_at_kick = torch.where(to_kick[:, None], b, ball_at_kick)
             phase, t_phase = torch.where(to_kick, 2, phase), torch.where(to_kick, 0.0, t_phase)
+            if RECORD:
+                for m in (go & ~fell, to_kick & ~fell):
+                    if m.any():
+                        bank.append(mdp.robot_state_for_bank(u, torch.nonzero(m).flatten()).cpu())
+                if ((phase == 2) | fell).all():
+                    break
             if see:  # the ball estimate is taken at handover (noisy, ±1 cm), zero while the walker drives
                 if not hasattr(u, "_kick_ball_est"):
                     u._kick_ball_est = torch.zeros(N, 2)
@@ -249,6 +258,12 @@ def main(walk_ckpt, kick_ckpt, aim_deg, see=False, detector=False, pass_deg=None
             fell |= f
             t_phase += 1 / 50
 
+    if RECORD:
+        states = torch.cat(bank)
+        torch.save({"states": states, "fields": mdp.STATE_BANK_FIELDS, "source": f"lineup_exam {walk_ckpt} "
+                    f"pass={pass_deg} DONE_POS={DONE_POS} seed={SEED}"}, RECORD)
+        print(f"saved {len(states)} handover states to {RECORD} (falls: {int(fell.sum())})")
+        return
     b_end = ball.data.root_link_pos_w[:, :2]
     kd = b_end - ball_at_kick
     kdir = wrap(torch.atan2(kd[:, 1], kd[:, 0]) - target)

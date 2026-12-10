@@ -661,6 +661,56 @@ def make_microduck_ball_kick_see_env_cfg(play: bool = False) -> ManagerBasedRlEn
     return cfg
 
 
+# ── BallKickAim: aimed kick that forgives where the ball is and how the walker handed over ─────────────
+# Why (pass rally 2026-12-04, kick exam 2026-12-08): passing takes ~20 s per pass because the line-up must put the
+# ball within ~1.5 cm of the kick spot (the walker's dead zone makes that slow); kick-see@499 still kicks the ball
+# toward its offset (−4 cm sideways → −33°, +4 cm → +17°, ±6° scatter centred) because ball_forward_velocity pays the
+# capped FORWARD component, so a 30° miss earned full pay; and ~1 kick in 10 in the rally ended crouched, which never
+# happens from the clean HOME stand the kick was trained on (exam: 0%) → it comes from the walker's handover stance.
+#   - ball_lateral_speed (cost, AIM_LATERAL_WEIGHT): prices ball speed across the aimed direction.
+#   - aim input: a per-episode aim angle ±AIM_RANGE_DEG (left +) rotates the kick direction every reward uses; the
+#     actor sees it in head slot 2 (always 0 for kick-see → see kick_aim_obs for the scaling). Replaces the −7° hack
+#     and lets a line-up stop at ~15° yaw error.
+#   - placement fixed at kick-see's final ±2.5 cm forward / ±4 cm sideways (no restart of its schedule).
+#   - walk_start: AIM_BANK_PROB of resets start from a recorded walker handover state (lineup_exam RECORD_HANDOVER:
+#     arrival and after the 1 s settle, normal line-up at 1.5 and 3 cm and pass mode), not from HOME.
+#   No crouch termination: upright already pays ~1% at the measured 28° crouch, and ending the episode there would
+#   take away the chance to learn to straighten up.
+AIM_RANGE_DEG = 15.0
+AIM_GAIN = 0.2
+AIM_LATERAL_WEIGHT = -8.0
+AIM_BANK = "src/mjlab_microduck/tasks/data/kick_handover_states.pt"
+AIM_BANK_PROB = 0.5
+
+
+def make_microduck_ball_kick_aim_env_cfg(play: bool = False, walk_start: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_ball_kick_see_env_cfg(play=play)
+    cfg.curriculum.pop("ball_placement", None)
+    cfg.events["reset_ball"].params["noise_xy"] = SEE_NOISE_STAGES[-1][1]
+    cfg.events["kick_aim"] = EventTermCfg(  # after reset_ball (sets the heading kick direction it rotates)
+        func=microduck_mdp.kick_aim_reset, mode="reset", params={"aim_range_deg": AIM_RANGE_DEG},
+    )
+    for grp in ("actor", "critic"):  # the critic needs the aim too: it decides which ball direction pays
+        cfg.observations[grp].terms["head_command"] = ObservationTermCfg(
+            func=microduck_mdp.kick_aim_obs, scale=SEE_OBS_SCALE, params={"aim_gain": AIM_GAIN},
+        )
+    cfg.rewards["ball_lateral_speed"] = RewardTermCfg(
+        func=microduck_mdp.ball_lateral_speed, weight=AIM_LATERAL_WEIGHT, params={"asset_name": "ball"},
+    )
+    if walk_start:  # right after set_ground_state (keeps its yaw), before reset_ball (placed off the final pose)
+        events = {}
+        for k, v in cfg.events.items():
+            events[k] = v
+            if k == "set_ground_state":
+                events["walk_start"] = EventTermCfg(
+                    func=microduck_mdp.reset_robot_from_state_bank, mode="reset",
+                    params={"bank_path": AIM_BANK, "prob": AIM_BANK_PROB},
+                )
+        assert "walk_start" in events
+        cfg.events = events
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 MicroduckBallKickRlCfg = RslRlOnPolicyRunnerCfg(
@@ -705,4 +755,13 @@ MicroduckBallKickRlCfg = RslRlOnPolicyRunnerCfg(
 
 MicroduckBallKickSeeRlCfg = dataclasses.replace(
     MicroduckBallKickRlCfg, experiment_name="ball_kick_see_right", run_name="ball_kick_see_right", max_iterations=1000,
+)
+
+
+MicroduckBallKickAimRlCfg = dataclasses.replace(
+    MicroduckBallKickRlCfg, experiment_name="ball_kick_aim", run_name="ball_kick_aim", max_iterations=1000,
+)
+MicroduckBallKickAimWalkStartRlCfg = dataclasses.replace(
+    MicroduckBallKickRlCfg, experiment_name="ball_kick_aim_walkstart", run_name="ball_kick_aim_walkstart",
+    max_iterations=1000,
 )

@@ -6176,6 +6176,139 @@ def ball_speed_overshoot_penalty(
     return over.clamp(0.0, max_penalty)
 
 
+# ── BallKickAim: aimed kick, direction cost, walker-handover starts ─────────────
+
+STATE_BANK_FIELDS = ("joint_pos(14)", "joint_vel(14)", "z", "roll", "pitch", "lin_vel_yawframe(3)", "ang_vel_body(3)")
+
+
+def _quat_rpy(q: torch.Tensor):
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    roll = torch.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+    pitch = torch.asin((2 * (w * y - z * x)).clamp(-1.0, 1.0))
+    yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    return roll, pitch, yaw
+
+
+def _quat_from_rpy(roll, pitch, yaw):
+    cr, sr = torch.cos(roll / 2), torch.sin(roll / 2)
+    cp, sp = torch.cos(pitch / 2), torch.sin(pitch / 2)
+    cy, sy = torch.cos(yaw / 2), torch.sin(yaw / 2)
+    return torch.stack([cr * cp * cy + sr * sp * sy, sr * cp * cy - cr * sp * sy,
+                        cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy], dim=1)
+
+
+def robot_state_for_bank(env: ManagerBasedRlEnv, env_ids: torch.Tensor, asset_name: str = "robot") -> torch.Tensor:
+    """(n, 37) yaw-free robot state (STATE_BANK_FIELDS) of ``env_ids``, read from qpos/qvel.
+
+    Recorded by ``scripts/lineup_exam.py`` (RECORD_HANDOVER) at the moment the walker hands over to the kick;
+    replayed by ``reset_robot_from_state_bank``. Assumes the robot is the first entity (free joint at qpos 0:7).
+    """
+    robot: Entity = env.scene[asset_name]
+    sid = torch.as_tensor(_servo_joint_ids(env, robot), device=env.device, dtype=torch.long)
+    ids = env_ids.to(env.device).long()
+    qpos, qvel = env.sim.data.qpos[ids], env.sim.data.qvel[ids]
+    roll, pitch, yaw = _quat_rpy(qpos[:, 3:7])
+    c, s = torch.cos(yaw), torch.sin(yaw)
+    v = qvel[:, 0:3]
+    v_yaw = torch.stack([c * v[:, 0] + s * v[:, 1], -s * v[:, 0] + c * v[:, 1], v[:, 2]], dim=1)
+    z = qpos[:, 2] - _env_origin_z(env, ids)
+    return torch.cat([qpos[:, 7 + sid], qvel[:, 6 + sid], z[:, None], roll[:, None], pitch[:, None],
+                      v_yaw, qvel[:, 3:6]], dim=1)
+
+
+def reset_robot_from_state_bank(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    bank_path: str,
+    prob: float = 0.5,
+    asset_name: str = "robot",
+):
+    """With probability ``prob`` per env, replace the reset robot state by a random recorded walker-handover state.
+
+    Keeps the yaw (and x, y) that ``set_random_ground_state`` drew; overwrites joints, joint velocities, trunk
+    height, roll/pitch and the base velocity (yaw-frame linear, body angular). Register AFTER set_ground_state and
+    BEFORE reset_ball (the ball is placed relative to the final robot pose). ``bank_path`` is relative to the repo
+    root or absolute; the file is a dict with ``states`` (n, 37) from ``robot_state_for_bank``.
+    """
+    if env_ids is None or len(env_ids) == 0 or prob <= 0.0:
+        return
+    bank = env.__dict__.get("_state_bank")
+    if bank is None:
+        path = bank_path if os.path.isabs(bank_path) else os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", bank_path)
+        bank = torch.load(path, map_location="cpu")["states"].to(env.device, dtype=torch.float)
+        assert bank.shape[1] == 37, bank.shape
+        env._state_bank = bank
+    ids = env_ids.to(env.device).long()
+    ids = ids[torch.rand(len(ids), device=env.device) < prob]
+    if len(ids) == 0:
+        return
+    st = bank[torch.randint(len(bank), (len(ids),), device=env.device)]
+    robot: Entity = env.scene[asset_name]
+    sid = torch.as_tensor(_servo_joint_ids(env, robot), device=env.device, dtype=torch.long)
+    _, _, yaw = _quat_rpy(env.sim.data.qpos[ids, 3:7])
+    c, s = torch.cos(yaw), torch.sin(yaw)
+    qpos, qvel = env.sim.data.qpos, env.sim.data.qvel
+    qpos[ids[:, None], (7 + sid)[None, :]] = st[:, 0:14]
+    qvel[ids[:, None], (6 + sid)[None, :]] = st[:, 14:28]
+    qpos[ids, 2] = st[:, 28] + _env_origin_z(env, ids)
+    qpos[ids, 3:7] = _quat_from_rpy(st[:, 29], st[:, 30], yaw)
+    vx, vy = st[:, 31], st[:, 32]
+    qvel[ids, 0] = c * vx - s * vy
+    qvel[ids, 1] = s * vx + c * vy
+    qvel[ids, 2] = st[:, 33]
+    qvel[ids, 3:6] = st[:, 34:37]
+
+
+def kick_aim_reset(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    aim_range_deg: float = 15.0,
+):
+    """Draw a per-episode aim angle (uniform ±aim_range_deg, + = left) and rotate the kick direction by it.
+
+    Register AFTER reset_ball (which sets the kick direction to the reset heading). The angle is held in
+    ``env._kick_aim`` (rad) and shown to the actor by ``kick_aim_obs``; every kick reward reads the rotated
+    direction, so the ball has to go where it is aimed, not where the robot faces.
+    """
+    if env_ids is None or len(env_ids) == 0:
+        return
+    ids = env_ids.to(env.device).long()
+    if not hasattr(env, "_kick_aim"):
+        env._kick_aim = torch.zeros(env.num_envs, device=env.device)
+    a = (torch.rand(len(ids), device=env.device) * 2 - 1) * math.radians(aim_range_deg)
+    env._kick_aim[ids] = a
+    kd = _ball_kick_dir(env)
+    x, y = kd[ids, 0].clone(), kd[ids, 1].clone()
+    kd[ids, 0] = torch.cos(a) * x - torch.sin(a) * y
+    kd[ids, 1] = torch.sin(a) * x + torch.cos(a) * y
+
+
+def kick_aim_obs(env: ManagerBasedRlEnv, aim_gain: float = 0.2) -> torch.Tensor:
+    """ACTOR obs, 4D head-command slot: [dx, dy, aim·aim_gain, 0] (ball estimate as BallKickSee + aim angle, rad).
+
+    Slot 2 was always 0 for BallKickSee (normalizer std 0, eps 0.01): with the term scale 0.25 and aim_gain 0.2,
+    ±15° (±0.26 rad) arrives as ±0.013 → about ±1.3 after normalizing, like the ±4 cm ball offset.
+    """
+    out = kick_ball_estimate_obs(env)
+    if hasattr(env, "_kick_aim"):
+        out[:, 2] = env._kick_aim * aim_gain
+    return out
+
+
+def ball_lateral_speed(env: ManagerBasedRlEnv, asset_name: str = "ball", max_speed: float = 2.0) -> torch.Tensor:
+    """|ball XY velocity across the kick direction| (m/s, ≥ 0, clamped). Cost: use a NEGATIVE weight.
+
+    ``ball_forward_velocity`` pays the forward component capped at the target speed, so a ball sent 30° off
+    at 1.15 m/s still earned the full payout (BallKickSee exam: −33° at −4 cm). This term prices the miss.
+    """
+    ball: Entity = env.scene[asset_name]
+    v = ball.data.root_link_lin_vel_w[:, :2]
+    kd = _ball_kick_dir(env)
+    lat = v[:, 1] * kd[:, 0] - v[:, 0] * kd[:, 1]
+    return torch.nan_to_num(lat.abs(), nan=0.0).clamp(0.0, max_speed)
+
+
 def single_foot_grounded_reward(
     env: ManagerBasedRlEnv,
     sensor_name: str,

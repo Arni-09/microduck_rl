@@ -2,6 +2,8 @@
 
   uv run scripts/episodic_exam.py kick <ckpt.pt> right|left
   uv run scripts/episodic_exam.py kick-see <ckpt.pt>          # BallKickSee (right foot, sees the ball offset)
+  uv run scripts/episodic_exam.py kick-aim <ckpt.pt> [--walk]  # BallKickAim rows (ball error + aim); --walk: every
+                                                               # robot starts from a recorded walker handover state
   uv run scripts/episodic_exam.py getup <ckpt.pt>
 
 kick:  the ball is placed off its trained spot by a fixed error per row (the line-up error a scripted
@@ -20,6 +22,8 @@ KICK_ROWS = [(0.0, 0.0), (0.015, 0.0), (-0.015, 0.0), (0.0, 0.015), (0.0, -0.015
              (0.0, 0.03), (0.0, -0.03), (0.03, 0.0)]  # ball error (forward, left) in metres
 SEE_ROWS = [(0.0, 0.0), (0.025, 0.0), (-0.025, 0.0), (0.0, 0.02), (0.0, -0.02), (0.0, 0.04), (0.0, -0.04),
             (0.02, 0.03), (-0.02, -0.03)]  # BallKickSee's trained range: ±2.5 cm forward, ±4 cm sideways
+AIM_ROWS = [(ex, ey, 0.0) for ex, ey in SEE_ROWS] + [(0.0, 0.0, 15.0), (0.0, 0.0, -15.0), (0.0, -0.04, 15.0),
+                                                      (0.0, 0.04, -15.0)]  # + aim (deg, + = left)
 GETUP_ROWS = ["face_down", "face_up", "sitting"]
 KICK_STEPS, GETUP_STEPS = 240, 290  # just under the 5 s / 6 s episodes (no auto-reset mid-measure)
 STAND_Z, STAND_TILT = 0.10, math.radians(25)
@@ -43,15 +47,32 @@ def load_policy(env, task, ckpt):
     return runner.get_inference_policy(device="cpu")
 
 
-def kick(ckpt, foot, see=False):
+def kick(ckpt, foot, see=False, aim=False, walk=False):
     import torch
     from mjlab_microduck.tasks import mdp
     from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import make_microduck_ball_kick_env_cfg
     from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import make_microduck_ball_kick_see_env_cfg
-    rows = SEE_ROWS if see else KICK_ROWS
+    rows = AIM_ROWS if aim else SEE_ROWS if see else KICK_ROWS
     task = "Mjlab-BallKickSee-Flat-MicroDuck" if see else "Mjlab-BallKick-Flat-MicroDuck"
-    err = torch.tensor(rows).repeat_interleave(REPS, 0)  # (N, 2) per-robot placement error
-    cfg = make_microduck_ball_kick_see_env_cfg(play=True) if see else make_microduck_ball_kick_env_cfg(play=True, kick_foot=foot)
+    err = torch.tensor([r[:2] for r in rows]).repeat_interleave(REPS, 0)  # (N, 2) per-robot placement error
+    if aim:
+        from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import make_microduck_ball_kick_aim_env_cfg
+        task = "Mjlab-BallKickAim-Flat-MicroDuck"
+        cfg = make_microduck_ball_kick_aim_env_cfg(play=True, walk_start=walk)
+        if walk:
+            cfg.events["walk_start"].params["prob"] = 1.0
+        aim_rad = torch.deg2rad(torch.tensor([r[2] for r in rows])).repeat_interleave(REPS, 0)
+
+        def fixed_aim(env, env_ids, **_):  # this robot's row aim instead of a random one
+            mdp.kick_aim_reset(env, env_ids, aim_range_deg=0.0)
+            a = aim_rad[env_ids.cpu()].to(env.device)
+            env._kick_aim[env_ids] = a
+            kd = mdp._ball_kick_dir(env)
+            x, y = kd[env_ids, 0].clone(), kd[env_ids, 1].clone()
+            kd[env_ids, 0], kd[env_ids, 1] = torch.cos(a) * x - torch.sin(a) * y, torch.sin(a) * x + torch.cos(a) * y
+        cfg.events["kick_aim"].func, cfg.events["kick_aim"].params = fixed_aim, {}
+    else:
+        cfg = make_microduck_ball_kick_see_env_cfg(play=True) if see else make_microduck_ball_kick_env_cfg(play=True, kick_foot=foot)
     p = cfg.events["reset_ball"].params
     nominal = p["offset"]
 
@@ -86,19 +107,24 @@ def kick(ckpt, foot, see=False):
                 end = ball.data.root_link_pos_w[:, :2].clone()
             else:  # a fallen robot resets its ball: freeze that robot's end point
                 end = torch.where(fell[:, None], end, ball.data.root_link_pos_w[:, :2])
+    robot = u.scene["robot"]
+    crouched = ~fell & ((robot.data.root_link_pos_w[:, 2] < 0.10) |
+                        (robot.data.projected_gravity_b[:, 2] > -math.cos(math.radians(15))))
     d = end - start
     travel = d.norm(dim=1)
     ang = torch.rad2deg(torch.atan2(kdir[:, 0] * d[:, 1] - kdir[:, 1] * d[:, 0], (kdir * d).sum(1)))
-    print(f"\nkick exam  {ckpt}  foot={foot}  ({REPS} robots per row, {KICK_STEPS / 50:.1f} s, no pushes)")
-    print(f"{'ball error fwd/left':>20} {'travel':>8} {'dir err (+=left)':>17} {'|err| max':>9} {'falls':>6}  result")
+    print(f"\nkick exam  {ckpt}  foot={foot}  ({REPS} robots per row, {KICK_STEPS / 50:.1f} s, no pushes"
+          f"{', walker-handover starts' if walk else ''})")
+    print(f"{'ball error fwd/left':>20} {'aim':>5} {'travel':>8} {'dir err (+=left)':>17} {'|err| max':>9} {'falls':>6} {'crouched':>8}  result")
     ok_all = True
-    for i, (ex, ey) in enumerate(rows):
+    for i, (ex, ey, *ad) in enumerate(rows):
         s = slice(i * REPS, (i + 1) * REPS)
         t, a, f = travel[s].mean().item(), ang[s], fell[s].float().mean().item()
+        c = crouched[s].float().mean().item()
         ok = a.abs().max().item() <= 10 and travel[s].min().item() >= 0.5 and f == 0
         ok_all &= ok
-        print(f"{ex * 100:+8.1f} / {ey * 100:+4.1f} cm {t:7.2f}m {a.mean().item():+9.1f} ± {a.std().item():4.1f}° "
-              f"{a.abs().max().item():8.1f}° {f:6.0%}  {'pass' if ok else 'FAIL'}")
+        print(f"{ex * 100:+8.1f} / {ey * 100:+4.1f} cm {(ad or [0.0])[0]:+4.0f}° {t:7.2f}m {a.mean().item():+9.1f} ± {a.std().item():4.1f}° "
+              f"{a.abs().max().item():8.1f}° {f:6.0%} {c:8.0%}  {'pass' if ok else 'FAIL'}")
     print(f"KICK {'PASSED' if ok_all else 'FAILED'} (|dir err| <= 10 deg, travel >= 0.5 m, no falls)")
 
 
@@ -141,4 +167,5 @@ if __name__ == "__main__":
     if skill == "getup":
         getup(ckpt)
     else:
-        kick(ckpt, rest[0] if rest else "right", see=skill == "kick-see")
+        kick(ckpt, "right" if skill != "kick" or not rest else rest[0], see=skill == "kick-see",
+             aim=skill == "kick-aim", walk="--walk" in rest)

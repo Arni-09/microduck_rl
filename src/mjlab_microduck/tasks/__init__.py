@@ -42,6 +42,9 @@ from .microduck_ground_pick_env_cfg import (
 from .microduck_ball_kick_env_cfg import (
     make_microduck_ball_kick_env_cfg,
     make_microduck_ball_kick_see_env_cfg,
+    make_microduck_ball_kick_aim_env_cfg,
+    MicroduckBallKickAimRlCfg,
+    MicroduckBallKickAimWalkStartRlCfg,
     MicroduckBallKickRlCfg,
     MicroduckBallKickSeeRlCfg,
 )
@@ -212,6 +215,23 @@ register_mjlab_task(
     env_cfg=make_microduck_ball_kick_see_env_cfg(),
     play_env_cfg=make_microduck_ball_kick_see_env_cfg(play=True),
     rl_cfg=MicroduckBallKickSeeRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# BallKickAim — kick-see + an aim input (±15°) + a cost on ball speed across the aimed direction.
+# WalkStart twin: half the resets start from recorded walker handover states (rally crouches came from there).
+register_mjlab_task(
+    task_id="Mjlab-BallKickAim-Flat-MicroDuck",
+    env_cfg=make_microduck_ball_kick_aim_env_cfg(),
+    play_env_cfg=make_microduck_ball_kick_aim_env_cfg(play=True),
+    rl_cfg=MicroduckBallKickAimRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+register_mjlab_task(
+    task_id="Mjlab-BallKickAimWalkStart-Flat-MicroDuck",
+    env_cfg=make_microduck_ball_kick_aim_env_cfg(walk_start=True),
+    play_env_cfg=make_microduck_ball_kick_aim_env_cfg(play=True, walk_start=True),
+    rl_cfg=MicroduckBallKickAimWalkStartRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
