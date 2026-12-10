@@ -31,9 +31,13 @@ KICK_S = float(os.environ.get("KICK_S", 4.5))
 UPRIGHT_DEG, KICK_MAX_S = float(os.environ.get("UPRIGHT_DEG", 10)), 8.0  # hand back to the walker only once upright
 HANDOVER = []  # (tilt deg, |ang vel| rad/s, ball still at feet) when the kick hands back to the walker
 INTERCEPT_MAX = 0.3                                   # m, how far a receiver side-steps onto the ball's line
+AIM_MAX = math.radians(15)                            # BallKickAim's trained aim range
 HOME, WAIT, LINEUP, SETTLE, KICK, RECOVER = range(6)
 STATES = ["home/intercept", "wait", "line-up", "settle", "kick", "recover"]
 RECOVER_S, BACKOFF_R = 1.0, 0.2  # after a kick: stand still, then step back if the ball is still at my feet
+GATE_POS, GATE_YAW = 0.05, math.radians(20)  # --kick-gate: max ball error / yaw error to start a kick
+REGATES = [0]
+KSTARTS = []  # per kick start: ball err x, y cm, yaw err deg, line-up timed out
 FALLS = []  # (state, s in state, ball distance m, ball speed) per fall
 
 
@@ -78,6 +82,15 @@ def main(a):
     for k in [k for k, c in cfg.curriculum.items() if (c.params or {}).get("event_name") == "push_robot"]:
         del cfg.curriculum[k]
     cfg.terminations.pop("out_of_terrain_bounds", None)
+    global DONE_POS
+    DONE_POS = a.done_pos
+    global DONE_YAW
+    DONE_YAW = math.radians(a.done_yaw)
+    if a.aim_input:  # BallKickAim policy: head slot 2 carries the aim angle (kick_aim_obs); 0 while walking
+        from mjlab.managers.observation_manager import ObservationTermCfg
+        from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import AIM_GAIN, SEE_OBS_SCALE
+        cfg.observations["actor"].terms["head_command"] = ObservationTermCfg(
+            func=mdp.kick_aim_obs, scale=SEE_OBS_SCALE, params={"aim_gain": AIM_GAIN})
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cpu"))
     walk, kick = [
         (lambda r: (r.load(c, load_cfg={"actor": True}, strict=False, map_location="cpu"), r.get_inference_policy(device="cpu"))[1])(
@@ -215,8 +228,12 @@ def main(a):
         kicks = torch.zeros(N, dtype=torch.long)
         kick_end = torch.full((N,), -99.0)
         ho_tilt = torch.zeros(N)
+        timed_out = torch.zeros(N, dtype=torch.bool)
+        kstart = torch.zeros(N, 4)  # at kick start: ball err x, y (cm), yaw err to partner (deg), line-up timed out
         if not hasattr(u, "_kick_ball_est"):
             u._kick_ball_est = torch.zeros(N, 2)
+        u._kick_aim = torch.zeros(N)
+        aim_held = torch.zeros(N)
         steps = int(a.secs * 50)
         with torch.inference_mode():
             for t in range(steps):
@@ -258,7 +275,8 @@ def main(a):
                         alive[k], end[k] = False, "fall"
                         i = k if f[k] else K + k
                         FALLS.append((STATES[int(state[i])], float(t_state[i]), float((bp[k] - p[i]).norm()),
-                                      float(ball_spd_live[k]), now - float(kick_end[i]), float(ho_tilt[i])))
+                                      float(ball_spd_live[k]), now - float(kick_end[i]), float(ho_tilt[i]),
+                                      kstart[i].tolist()))
                     elif bp[k, 1].abs() > LANE or bp[k, 0] < -LANE or bp[k, 0] > D + LANE:
                         alive[k], end[k] = False, "ball out of lane"
                     elif now - last_cross[k] > STALL_S:
@@ -285,13 +303,27 @@ def main(a):
                 ey = -torch.sin(yaw) * bl[:, 0] + torch.cos(yaw) * bl[:, 1] - sy
                 arrived = (torch.stack([ex, ey], 1).norm(dim=1) < DONE_POS) & (wrap(aim - yaw).abs() < DONE_YAW)
                 new = torch.where((state == LINEUP) & (arrived | (t_state > LINEUP_S)), SETTLE, new)
+                timed_out = torch.where((state == LINEUP) & ~arrived & (t_state > LINEUP_S), True,
+                                        torch.where(state == LINEUP, False, timed_out))
                 new = torch.where((state == LINEUP) & ~mine, HOME, new)
                 to_kick = (state == SETTLE) & (t_state > SETTLE_S)
+                if a.kick_gate:  # after a timed-out line-up: kick only if the ball is roughly on the spot, else line up again
+                    ok = (torch.stack([ex, ey], 1).norm(dim=1) < GATE_POS) & (wrap(aim - yaw).abs() < GATE_YAW)
+                    regate = to_kick & ~ok
+                    REGATES[0] += int(regate.sum())
+                    new = torch.where(regate, LINEUP, new)
+                    to_kick &= ok
                 new = torch.where(to_kick, KICK, new)
                 u._kick_ball_est = torch.where(to_kick[:, None], torch.stack([ex, ey], 1) + torch.randn(N, 2) * 0.01,
                                                u._kick_ball_est)
+                if a.aim_input:  # aim = where the partner is, relative to where I face (clipped to the trained ±15°)
+                    aim_held = torch.where(to_kick, wrap(aim - yaw).clamp(-AIM_MAX, AIM_MAX), aim_held)
                 tilt = torch.rad2deg(torch.acos((-robot.data.projected_gravity_b[:, 2]).clamp(-1, 1)))
                 done_kick = (state == KICK) & (((t_state > KICK_S) & (tilt < UPRIGHT_DEG)) | (t_state > KICK_MAX_S))
+                kstart = torch.where(to_kick[:, None], torch.stack(
+                    [ex * 100, ey * 100, torch.rad2deg(wrap(aim - yaw)), timed_out.float()], 1), kstart)
+                if to_kick.any():
+                    KSTARTS.extend(kstart[to_kick].tolist())
                 kicked |= to_kick  # from the kick's start: the ball crosses the midline ~1 s in, before the kick phase ends
                 kicks += to_kick.long()
                 new = torch.where(done_kick, RECOVER, new)
@@ -345,6 +377,8 @@ def main(a):
                 vx = torch.where((state == RECOVER) & (t_state > RECOVER_S), -VX_MIN, vx)  # back straight off the ball
                 twist.vel_command_b[:, 0], twist.vel_command_b[:, 1], twist.vel_command_b[:, 2] = vx, vy, wz
                 u._kick_ball_est = torch.where((state == KICK)[:, None], u._kick_ball_est, 0.0)
+                if a.aim_input:
+                    u._kick_aim = torch.where(state == KICK, aim_held, 0.0)
                 act = torch.where((state == KICK)[:, None], kick(obs), walk(obs))
                 if getup is not None:
                     act = torch.where(((state == RECOVER) & (tilt > UPRIGHT_DEG + 5))[:, None], getup(obs), act)
@@ -381,6 +415,7 @@ def main(a):
         return
     passes, kicks, end, min_gap = rally(a.seed)
     print(f"\nPASS RALLY  walk={a.walk}  kick={a.kick}  {K} pairs, {D:.1f} m apart, {a.secs:.0f} s, aim {a.aim:+.0f}°, "
+          f"line-up ≤{DONE_POS*100:.1f} cm / {math.degrees(DONE_YAW):.0f}°, aim input {'on' if a.aim_input else 'off'}, "
           f"μ_roll {mdp.PASS_ROLL_MU[0]}–{mdp.PASS_ROLL_MU[-1]}")
     for k in range(K):
         print(f"  pair {k:2d}: {int(passes[k]):3d} passes / {int(kicks[k] + kicks[K + k]):2d} kicks, ended: {end[k]:<16} μ {mu[k]:.4f}, closest robots {min_gap[k]:.2f} m"
@@ -399,9 +434,17 @@ def main(a):
     if FALLS:
         from collections import Counter
         print("falls by state: " + ", ".join(f"{k} {n}" for k, n in Counter(f[0] for f in FALLS).most_common()))
-        for st_, ts, bd, bs, ke, ht in FALLS:
+        for st_, ts, bd, bs, ke, ht, ks in FALLS:
             print(f"  fell in {st_:<15} {ts:4.1f} s into it, ball {bd:.2f} m away, ball speed {bs:.2f}, "
-                  f"{ke:5.1f} s after my last kick ended, tilt at that handover {ht:4.1f}°")
+                  f"{ke:5.1f} s after my last kick ended, tilt at that handover {ht:4.1f}°"
+                  + (f" | kick started with ball err ({ks[0]:+.1f}, {ks[1]:+.1f}) cm, yaw err {ks[2]:+.0f}°"
+                     f"{', LINE-UP TIMED OUT' if ks[3] else ''}" if st_ == "kick" else ""))
+    if KSTARTS:
+        ks = torch.tensor(KSTARTS)
+        print(f"kick starts: {len(ks)}; |ball err| mean {ks[:, :2].norm(dim=1).mean():.1f} cm, "
+              f"x {ks[:, 0].mean():+.1f}±{ks[:, 0].std():.1f}, y {ks[:, 1].mean():+.1f}±{ks[:, 1].std():.1f} cm; "
+              f"|yaw err| mean {ks[:, 2].abs().mean():.0f}° (max {ks[:, 2].abs().max():.0f}°); "
+              f"line-up timed out {int(ks[:, 3].sum())}; kicks refused by the gate {REGATES[0]}")
     tot = passes.sum().item()
     print(f"total {tot} passes = {tot / K:.1f} per pair in {a.secs:.0f} s → {a.secs * K / max(tot, 1):.1f} s per pass; "
           f"rallies still running at the end: {sum(e == 'running' for e in end)}/{K}; "
@@ -420,6 +463,12 @@ if __name__ == "__main__":
     ap.add_argument("--secs", type=float, default=120.0)
     ap.add_argument("--aim", type=float, default=-7.0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--aim-input", action="store_true",
+                    help="BallKickAim kick: feed the partner direction (rel. to my heading, ±15°) into head slot 2")
+    ap.add_argument("--kick-gate", action="store_true",
+                    help="don't kick when the ball is > 5 cm off the spot or the yaw > 20° off (timed-out line-up): line up again")
+    ap.add_argument("--done-pos", type=float, default=DONE_POS, help="line-up position tolerance, m")
+    ap.add_argument("--done-yaw", type=float, default=math.degrees(DONE_YAW), help="line-up yaw tolerance, deg")
     ap.add_argument("--record", help="write one pair's rally (--secs) to this mp4 instead (use --pairs 1)")
     ap.add_argument("--view", action="store_true", help="watch one pair live (macOS: run with mjpython); restarts after each rally")
     args = ap.parse_args()

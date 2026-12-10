@@ -30,6 +30,8 @@ TASK = sys.argv[2]
 cfg = load_env_cfg(TASK, play=True)
 cfg.scene.num_envs = 1
 cfg.events.pop("push_robot", None)
+for k in [k for k, c in cfg.curriculum.items() if (c.params or {}).get("event_name") == "push_robot"]:
+    del cfg.curriculum[k]  # its schedule would look the removed event up and crash (kick tasks)
 cfg.terminations.pop("time_out", None)  # drive as long as you like (falls / ball lost still reset)
 cfg.commands["twist"].resampling_time_range = (1e9, 1e9)  # never pick a random command
 cfg.commands["twist"].rel_standing_envs = 0.0  # else 10% of resets pin the speed at 0
