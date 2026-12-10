@@ -1167,6 +1167,76 @@ class OdomAnchorOverlay:
             scn.ngeom += 1
 
 
+def run_headless(args, policy, model, data, bam_ctrl, qpos_adr, decimation, control_dt, csv_data):
+    """--headless: scripted 'vx,vy,wz' segments, no viewer. Same control loop as the
+    viewer path (infer -> apply_action -> BAM update + mj_step x decimation) at
+    full speed. A fall (trunk tilt > 60 deg or trunk z < 7 cm) is counted and the
+    robot is reset to the default pose so later segments still get tested.
+    Velocities are body-frame, averaged over the segment after a 2 s settle."""
+    segments = [tuple(float(v) for v in s.split(",")) for s in args.headless_cmds.split(";") if s.strip()]
+    qvel_adr = int(model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "trunk_base_freejoint")])
+    steps = int(round(args.duration / control_dt))
+    settle = min(int(round(2.0 / control_dt)), steps // 2)
+
+    def reset_pose():
+        data.qvel[:] = 0.0
+        data.qpos[qpos_adr:qpos_adr + 3] = [0.0, 0.0, 0.125]
+        data.qpos[qpos_adr + 3:qpos_adr + 7] = [1, 0, 0, 0]
+        for i, qi in enumerate(policy.joint_qpos_indices):
+            data.qpos[qi] = policy.default_pose[i]
+        if bam_ctrl is not None:
+            bam_ctrl.reset(data.qpos)
+        policy.set_position_targets(policy.default_pose)
+        policy.last_action[:] = 0.0
+        mujoco.mj_forward(model, data)
+
+    print(f"\nHeadless rehearsal: {len(segments)} segments x {args.duration:.1f} s "
+          f"(velocities averaged after {settle * control_dt:.0f} s settle)")
+    print(f"{'cmd vx,vy,wz':>16} | {'fwd':>6} {'lat':>6} {'yaw':>6} | {'tilt max':>8} {'tilt mean':>9} | {'z mm':>5} | falls")
+    total_falls = 0
+    for seg in segments:
+        reset_pose()
+        policy.set_vel_cmd(*seg)
+        vs, tilts, zs, falls = [], [], [], 0
+        for k in range(steps):
+            obs = policy.get_observations() if csv_data is not None else None  # what the policy sees
+            action = policy.infer()
+            policy.apply_action(action)
+            if csv_data is not None:
+                row = {"step": len(csv_data), "time": len(csv_data) * control_dt}
+                row.update({f"obs_{i}": obs[i] for i in range(obs.size)})
+                row.update({f"action_{i}": action[i] for i in range(action.size)})
+                csv_data.append(row)
+            for _ in range(decimation):
+                if bam_ctrl is not None:
+                    bam_ctrl.update()
+                mujoco.mj_step(model, data)
+            quat = data.qpos[qpos_adr + 3:qpos_adr + 7].astype(np.float32)
+            g = policy.quat_rotate_inverse(quat, np.array([0.0, 0.0, -1.0], dtype=np.float32))
+            tilt = math.degrees(math.acos(float(np.clip(-g[2], -1.0, 1.0))))
+            z = float(data.qpos[qpos_adr + 2])
+            tilts.append(tilt)
+            zs.append(z)
+            if k >= settle:
+                vb = policy.quat_rotate_inverse(quat, data.qvel[qvel_adr:qvel_adr + 3].astype(np.float32))
+                vs.append((float(vb[0]), float(vb[1]), float(data.qvel[qvel_adr + 5])))
+            if tilt > 60.0 or z < 0.07:
+                falls += 1
+                reset_pose()
+        total_falls += falls
+        v = np.mean(vs, axis=0) if vs else np.zeros(3)
+        print(f"{seg[0]:5.2f},{seg[1]:5.2f},{seg[2]:5.2f} | {v[0]:+6.3f} {v[1]:+6.3f} {v[2]:+6.3f} | "
+              f"{max(tilts):8.1f} {np.mean(tilts):9.1f} | {np.mean(zs) * 1000:5.0f} | {falls}")
+    print(f"Total falls: {total_falls}")
+
+    if csv_data:
+        print(f"Saving {len(csv_data)} steps to: {args.save_csv}")
+        with open(args.save_csv, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=csv_data[0].keys())
+            w.writeheader()
+            w.writerows(csv_data)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run ONNX policy in MuJoCo")
     parser.add_argument("--roller", action="store_true", help="Use roller skate robot XML (robot_walk_rollers.xml)")
@@ -1230,6 +1300,15 @@ def main():
                              "simulated legs (perfect IMU) and print each set's error against the "
                              "true trunk pose every second and at exit. Drives the robot around to "
                              "compare drift; combine with --odom-anchor-points to see each anchor.")
+    parser.add_argument("--headless", action="store_true",
+                        help="No viewer / keyboard: run a scripted velocity-command sequence for --duration "
+                             "seconds per segment and print per-segment tilt, falls and commanded vs achieved "
+                             "velocity (works over SSH). Use with --walking [--new-cmd-obs].")
+    parser.add_argument("--duration", type=float, default=12.0,
+                        help="--headless: seconds per command segment (default: 12).")
+    parser.add_argument("--headless-cmds", type=str,
+                        default="0,0,0;0.1,0,0;0.2,0,0;0.3,0,0;0,0,0.8;0,0,-0.8",
+                        help="--headless: ';'-separated 'vx,vy,wz' segments (default: stand, fwd 0.1/0.2/0.3, turn +/-0.8).")
     args = parser.parse_args()
 
     if not args.walking and not args.standing and not args.sitstand:
@@ -1606,6 +1685,10 @@ def main():
                     policy.bump_body("yaw", -policy.body_cmd_step_angle)
         except Exception as e:
             print(f"Key press error: {e}")
+
+    if args.headless:
+        run_headless(args, policy, model, data, bam_ctrl, qpos_adr, decimation, control_dt, csv_data)
+        return
 
     print("\nKeyboard controls (type in THIS terminal — the viewer window no longer captures keys):")
     print("  [ Velocity mode (default) ]")
