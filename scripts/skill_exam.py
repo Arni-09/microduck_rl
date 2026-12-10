@@ -17,7 +17,7 @@ from concurrent.futures import ProcessPoolExecutor
 from importlib.util import find_spec
 
 # Pass marks
-SPEED_TOL = 0.05     # m/s, mean forward speed vs asked
+SPEED_TOL = float(os.environ.get("EXAM_SPEED_TOL", 0.05))  # m/s, mean forward speed vs asked (WalkSpeed card: 0.02)
 TURN_TOL = 0.15      # rad/s, mean turn rate vs asked
 MAX_FALLS = 0.0      # fraction of robots in a row
 MIN_BALL_KEPT = 0.9  # fraction of robots that still have the ball at the end
@@ -138,7 +138,7 @@ def run(ckpts, skill, a, b):
             res.append((vx[s].mean().item(), wz[s].mean().item(), fell[s].float().mean().item(),
                         1 - lost[s].float().mean().item() if has_ball else None, bd[s].mean().item(),
                         vis[s].mean().item(), hm[s].mean(0).tolist(), hs[s].mean(0).tolist(), hv[s].mean().item(),
-                        2 * wz[s].std().item() / REPS ** 0.5))
+                        2 * wz[s].std().item() / REPS ** 0.5, 2 * vx[s].std().item() / REPS ** 0.5))
         out.append(res)
     return out
 
@@ -150,15 +150,15 @@ def report(ckpt, skill, res):
           + (f" {'ball kept':>9} {'ball dist':>9} {'in view':>7}" if has_ball else "")
           + f"  {'head Δ neck/pitch/yaw (±sd)':>30} {'head rms':>8}  result")
     ok_all = True
-    for (cx, cz), (mx, mz, f, kept, dist, vis, hm, hs, hv, mz_ci) in zip(rows, res):
+    for (cx, cz), (mx, mz, f, kept, dist, vis, hm, hs, hv, mz_ci, mx_ci) in zip(rows, res):
         ok = abs(mx - cx) <= SPEED_TOL and abs(mz - cz) <= TURN_TOL and f <= MAX_FALLS and (not has_ball or kept >= MIN_BALL_KEPT)
         ok_all &= ok
-        line = f"{cx:+7.2f} / {cz:+5.2f}  {mx:+7.2f} / {mz:+5.2f}±{mz_ci:.2f}  {f:6.0%}"
+        line = f"{cx:+7.2f} / {cz:+5.2f}  {mx:+7.3f}±{mx_ci:.3f} / {mz:+5.2f}±{mz_ci:.2f} (err {mx - cx:+.3f})  {f:6.0%}"
         if has_ball:
             line += f" {kept:9.0%} {dist:8.2f}m {vis:7.0%}"
         line += "  " + " ".join(f"{a:+.2f}±{b:.2f}" for a, b in zip(hm, hs)) + f" {hv:6.2f}r/s"
         print(line + ("  pass" if ok else "  FAIL"))
-    print("turn ±x = 2 SE across the row's robots: a change between checkpoints smaller than that is noise")
+    print("speed/turn ±x = 2 SE across the row's robots: a change between checkpoints smaller than that is noise")
     print(f"marks: speed ±{SPEED_TOL} m/s, turn ±{TURN_TOL} rad/s, falls ≤{MAX_FALLS:.0%}"
           + (f", ball kept ≥{MIN_BALL_KEPT:.0%}" if has_ball else ""))
     print(f"SKILL {'PASSED' if ok_all else 'FAILED'}")

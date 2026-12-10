@@ -5648,6 +5648,36 @@ def head_pose_bias_penalty(
     return out
 
 
+def track_lin_vel_x_avg(
+    env: ManagerBasedRlEnv,
+    std: float,
+    command_name: str = "twist",
+    tau_s: float = 1.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Gaussian on the TIME-AVERAGED forward speed: exp(-(cmd_x - EMA(v_x))² / std²).
+
+    Companion to the instantaneous ``track_linear_velocity``, same idea as head_pose_bias:
+    stepping makes the body's speed swing within every stride (and sway sideways, bob up and
+    down) — an error walking can't escape and standing can. A tight instantaneous std prices
+    that swing like a miss: WalkSpeed strict-instant (std 0.1 on instantaneous xy+z, 2026-12-09)
+    made walk-38250 ~40% slower. Averaging v_x over ``tau_s`` lets the swing cancel and prices
+    only the steady shortfall, which the policy can escape by walking faster.
+
+    The EMA starts at the current speed on a fresh episode (no charge for the start).
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    vx = torch.nan_to_num(asset.data.root_link_lin_vel_b[:, 0], nan=0.0)  # a NaN must not stick in the EMA
+    if not hasattr(env, "_vx_avg_ema"):
+        env._vx_avg_ema = vx.clone()
+    fresh = env.episode_length_buf <= 1
+    env._vx_avg_ema[fresh] = vx[fresh]
+    alpha = min(1.0, float(env.step_dt) / max(tau_s, 1e-6))
+    env._vx_avg_ema = (1.0 - alpha) * env._vx_avg_ema + alpha * vx
+    cmd_x = env.command_manager.get_command(command_name)[:, 0]
+    return torch.exp(-torch.square(cmd_x - env._vx_avg_ema) / std**2)
+
+
 def body_pose_tracking_6d(
     env: ManagerBasedRlEnv,
     command_name: str = "body_pose",

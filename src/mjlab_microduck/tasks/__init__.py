@@ -27,6 +27,12 @@ from .microduck_velocity_env_cfg import (
     make_microduck_velocity_env_cfg,
     MicroduckRlCfg,
 )
+from .microduck_velocity_speed_env_cfg import (
+    make_microduck_velocity_speed_env_cfg,
+    make_microduck_velocity_speed_avgvx_env_cfg,
+    MicroduckWalkSpeedRlCfg,
+    MicroduckWalkSpeedAvgVxRlCfg,
+)
 from .microduck_standup_env_cfg import (
     make_microduck_standup_env_cfg,
     MicroduckStandUpRlCfg,
@@ -127,6 +133,23 @@ register_mjlab_task(
     env_cfg=make_microduck_velocity_env_cfg(),
     play_env_cfg=make_microduck_velocity_env_cfg(play=True),
     rl_cfg=MicroduckRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Walker speed fine-tune, strict-INSTANT linear tracking (run walkspeed-seed1: FAILED, ~40% slower).
+register_mjlab_task(
+    task_id="Mjlab-WalkSpeed-Flat-MicroDuck",
+    env_cfg=make_microduck_velocity_speed_env_cfg(),
+    play_env_cfg=make_microduck_velocity_speed_env_cfg(play=True),
+    rl_cfg=MicroduckWalkSpeedRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+# Walker speed fine-tune, walker's reward + strict term on the AVERAGED forward speed.
+register_mjlab_task(
+    task_id="Mjlab-WalkSpeedAvgVx-Flat-MicroDuck",
+    env_cfg=make_microduck_velocity_speed_avgvx_env_cfg(),
+    play_env_cfg=make_microduck_velocity_speed_avgvx_env_cfg(play=True),
+    rl_cfg=MicroduckWalkSpeedAvgVxRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
