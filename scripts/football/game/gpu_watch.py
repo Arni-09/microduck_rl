@@ -4,8 +4,10 @@
   uv run scripts/football/game/gpu_watch.py \
       --run football/runs/gpu-selfplay-from-v4-it950 --every 30 --final 1250
 
-Appends one row per checkpoint to football/eval/gpu/<run>_curve.csv (fixed seeds,
-so rows are paired comparisons). Exits after evaluating --final.
+Appends one row per checkpoint to football/eval/gpu/<run>_curve.csv (fixed seeds; the
+GPU game is NOT run-to-run deterministic: the same command gave +1.08 and +1.24 for
+model_1250, so rows are not paired). Exits after evaluating --final. Pass the run's
+--walker / --n-per-team / --pitch. GPU0 only: running it next to a training run slows both.
 """
 import argparse
 import csv
@@ -16,7 +18,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(__file__))
-from gpu_play import fmt, play  # noqa: E402
+from gpu_play import add_game_args, fmt, game_kw, play  # noqa: E402
 
 
 def main():
@@ -28,6 +30,8 @@ def main():
     ap.add_argument("--matches", type=int, default=512)
     ap.add_argument("--duration", type=float, default=120.0)
     ap.add_argument("--opponent", default="scripted")
+    ap.add_argument("--seed", type=int, default=7000)
+    add_game_args(ap)
     a = ap.parse_args()
     name = os.path.basename(a.run.rstrip("/"))
     out = f"football/eval/gpu/{name}_curve.csv"
@@ -41,7 +45,7 @@ def main():
         todo = sorted(i for i in cks if i not in done and ((i - a.start) % a.every == 0 or i == a.final))
         for i in todo:
             time.sleep(5)   # let the save finish
-            s, _ = play(cks[i], a.opponent, a.matches, a.duration, seed=7000)
+            s, _ = play(cks[i], a.opponent, a.matches, a.duration, seed=a.seed, **game_kw(a))
             new = not os.path.exists(out)
             with open(out, "a", newline="") as f:
                 w = csv.writer(f)
