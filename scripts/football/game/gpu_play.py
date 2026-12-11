@@ -1,40 +1,50 @@
 #!/usr/bin/env python3
-"""GPU tournament: many full-physics 3v3 matches at once (football/gpu_env.py).
+"""GPU tournament: many full-physics football matches at once (football/gpu_env.py).
 
-Same controllers and statistics as scripts/football/game/play.py (the CPU evaluator):
-`scripted`, `stand`, `random`, a checkpoint path (greedy) or `sample:<path>`.
-Formation kickoffs, half of the matches with sides swapped.
+Controllers: `scripted`, `stand`, `random`, a checkpoint path (greedy) or
+`sample:<path>`. Formation kickoffs, half of the matches with sides swapped.
+Every player runs the same low-level walker (--walker, football/walkers.py).
+Runs on cuda:0 = GPU0 (CUDA_VISIBLE_DEVICES defaults to 0: GPU1 is the local LLM).
 
-  uv run scripts/football/game/gpu_play.py \
-      --blue football/runs/<run>/policy.pt --red scripted --matches 512 --duration 120 \
-      --json football/eval/gpu/<tag>.json
+  uv run scripts/football/game/gpu_play.py --blue football/runs/<run>/policy.pt --red scripted \
+      --matches 512 --duration 120 --json football/eval/gpu/<tag>.json [--walker avgvx] \
+      [--n-per-team 2] [--pitch 3.0 2.0 0.6]
+
+Per match: goals, falls (tilt > 60 deg), possession (share of 0.2 s steps in which the
+team's player is the one closest to the ball and within 0.25 m of it), mean ball x,
+and the time players spent in the get-up policy (walkers with one).
 """
 import argparse
 import json
+import os
 import time
 
-import numpy as np
-import torch
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")   # GPU0 only: GPU1 runs the local LLM
 
-from mjlab_microduck.football import field as F
-from mjlab_microduck.football.gpu_env import GpuEnvCfg, GpuFootballEnv, NPT, scripted_team_t
-from mjlab_microduck.football.gpu_physics import GpuPhysicsCfg
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+
+from mjlab_microduck.football import field as F  # noqa: E402
+from mjlab_microduck.football.gpu_env import GpuEnvCfg, GpuFootballEnv, scripted_team_t  # noqa: E402
+from mjlab_microduck.football.gpu_physics import GpuPhysicsCfg  # noqa: E402
 
 
 class Ctl:
-    """spec -> callable(state, obs_team (W,3,D), team) -> (W,3) long actions."""
+    """spec -> callable(state, obs_team (W,npt,D), team) -> (W,npt) long actions."""
 
-    def __init__(self, spec, W, device, seed):
-        self.spec, self.W, self.dev = spec, W, device
+    def __init__(self, spec, W, npt, device, seed, pitch=F.DEFAULT_PITCH):
+        self.spec, self.W, self.npt, self.dev, self.pitch = spec, W, npt, device, pitch
         self.gen = torch.Generator(device=device)
         self.gen.manual_seed(seed)
-        self.cur = None
+        self.cur = {}            # random controller: held primitive per team side
         self.net = None
         if spec not in ("scripted", "stand", "random"):
             from mjlab_microduck.football.policy import ActorCritic
             path = spec.split(":", 1)[1] if spec.startswith("sample:") else spec
             ck = torch.load(path, map_location=device, weights_only=False)
-            self.net = ActorCritic(tuple(ck.get("hidden", (256, 256)))).to(device)
+            n_ck = ck.get("n_per_team", F.N_PER_TEAM)
+            assert n_ck == npt, f"{path} was trained for {n_ck} per team, the game has {npt}"
+            self.net = ActorCritic(tuple(ck.get("hidden", (256, 256))), n_ck).to(device)
             self.net.load_state_dict(ck["model"])
             self.net.eval()
             self.greedy = not spec.startswith("sample:")
@@ -42,32 +52,42 @@ class Ctl:
     @torch.no_grad()
     def __call__(self, st, obs, team):
         if self.spec == "scripted":
-            return scripted_team_t(st, team)
+            return scripted_team_t(st, team, self.pitch)
         if self.spec == "stand":
-            return torch.zeros(self.W, NPT, dtype=torch.long, device=self.dev)
+            return torch.zeros(self.W, self.npt, dtype=torch.long, device=self.dev)
         if self.spec == "random":   # football.policy.RandomCtl: hold a random primitive, switch w.p. 0.1
-            new = torch.randint(0, F.N_ACTIONS, (self.W, NPT), generator=self.gen, device=self.dev)
-            if self.cur is None:
-                self.cur = new
+            # One held primitive per side: the controller is asked for both sides every step
+            # (sides are swapped in half the worlds); a shared one switched twice as often.
+            new = torch.randint(0, F.N_ACTIONS, (self.W, self.npt), generator=self.gen, device=self.dev)
+            if team not in self.cur:
+                self.cur[team] = new
             sw = torch.rand(self.W, 1, generator=self.gen, device=self.dev) < 0.1
-            self.cur = torch.where(sw, new, self.cur)
-            return self.cur
+            self.cur[team] = torch.where(sw, new, self.cur[team])
+            return self.cur[team]
         logits = self.net.actor(obs)
         if self.greedy:
             return logits.argmax(-1)
         return torch.distributions.Categorical(logits=logits).sample()
 
 
-def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None):
+def make_env(W, duration, seed, device="cuda:0", walker="velstand", n_per_team=F.N_PER_TEAM,
+             pitch=F.DEFAULT_PITCH, actions=None):
+    return GpuFootballEnv(GpuEnvCfg(episode_s=duration, random_kickoff_prob=0.0, stagger=False, actions=actions,
+                                    physics=GpuPhysicsCfg(num_worlds=W, device=device, seed=seed, walker=walker,
+                                                          n_per_team=n_per_team, pitch=pitch)))
+
+
+def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, **env_kw):
     """Returns (summary dict, per-match list). Worlds [0, matches/2) have blue = team 0,
-    the rest blue = team 1 (sides swapped)."""
+    the rest blue = team 1 (sides swapped). env_kw: walker, n_per_team, pitch, actions."""
     W = matches
     if env is None:
-        env = GpuFootballEnv(GpuEnvCfg(episode_s=duration, random_kickoff_prob=0.0, stagger=False,
-                                       physics=GpuPhysicsCfg(num_worlds=W, device=device, seed=seed)))
+        env = make_env(W, duration, seed, device, **env_kw)
+    NPT = env.npt
     obs, _ = env.reset_all()
     env.t.zero_()
-    cb, cr = Ctl(blue, W, device, seed + 1), Ctl(red, W, device, seed + 2)
+    env.phys.recover_steps.zero_()
+    cb, cr = Ctl(blue, W, NPT, device, seed + 1, env.pitch), Ctl(red, W, NPT, device, seed + 2, env.pitch)
     swap = torch.arange(W, device=device) >= W // 2
     dev = device
     falls = torch.zeros(W, 2, device=dev)
@@ -88,26 +108,32 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None):
         obs, _, _, done, info = env.step(torch.cat([t0, t1], 1))
         falls += info["falls_team"].float()
     score = env.score.float()
-    # map team columns to blue/red
-    sw = swap[:, None]
-    blue_g = torch.where(swap, score[:, 1], score[:, 0])
-    red_g = torch.where(swap, score[:, 0], score[:, 1])
-    blue_f = torch.where(swap, falls[:, 1], falls[:, 0])
-    red_f = torch.where(swap, falls[:, 0], falls[:, 1])
-    blue_p = torch.where(swap, poss[:, 1], poss[:, 0]) / steps
-    red_p = torch.where(swap, poss[:, 0], poss[:, 1]) / steps
+    rec = env.phys.recover_steps.reshape(W, 2, NPT).sum(-1) * 0.02          # s in the get-up policy, per team
+
+    def side(x, blue_side):   # team columns -> blue (0) / red (1)
+        return torch.where(swap, x[:, 1 - blue_side], x[:, blue_side])
+
+    blue_g, red_g = side(score, 0), side(score, 1)
+    blue_f, red_f = side(falls, 0), side(falls, 1)
+    blue_p, red_p = side(poss, 0) / steps, side(poss, 1) / steps
+    blue_r, red_r = side(rec, 0), side(rec, 1)
     bx = torch.where(swap, -ball_x, ball_x) / steps          # >0: ball in red's half on average
     diff = (blue_g - red_g).cpu().numpy()
-    s = dict(matches=W, duration=duration,
+    tot_p = float((blue_p + red_p).sum())
+    s = dict(matches=W, duration=duration, n_per_team=NPT,
              blue_win=float((blue_g > red_g).float().mean()), draw=float((blue_g == red_g).float().mean()),
              blue_loss=float((blue_g < red_g).float().mean()),
              blue_goals_per_match=float(blue_g.mean()), red_goals_per_match=float(red_g.mean()),
              goal_diff_per_match=float(diff.mean()), goal_diff_sem=float(diff.std(ddof=1) / np.sqrt(W)),
              blue_falls_per_match=float(blue_f.mean()), red_falls_per_match=float(red_f.mean()),
              blue_possession=float(blue_p.mean()), red_possession=float(red_p.mean()),
+             blue_possession_share=float(blue_p.sum()) / tot_p if tot_p > 0 else float("nan"),
+             blue_getup_s_per_match=float(blue_r.mean()), red_getup_s_per_match=float(red_r.mean()),
              mean_ball_x_blue_attack=float(bx.mean()))
-    per = [dict(blue_goals=int(b), red_goals=int(r), swapped=bool(w)) for b, r, w in
-           zip(blue_g.tolist(), red_g.tolist(), swap.tolist())]
+    per = [dict(blue_goals=int(b), red_goals=int(r), blue_falls=int(bf), red_falls=int(rf),
+                blue_possession=round(float(bp), 4), red_possession=round(float(rp), 4), swapped=bool(w))
+           for b, r, bf, rf, bp, rp, w in zip(blue_g.tolist(), red_g.tolist(), blue_f.tolist(), red_f.tolist(),
+                                              blue_p.tolist(), red_p.tolist(), swap.tolist())]
     return s, per
 
 
@@ -115,7 +141,27 @@ def fmt(tag, s):
     return (f"{tag:34s} win {s['blue_win']:.2f} draw {s['draw']:.2f} loss {s['blue_loss']:.2f} | goals "
             f"{s['blue_goals_per_match']:.2f}-{s['red_goals_per_match']:.2f} | diff {s['goal_diff_per_match']:+.2f} "
             f"+- {s['goal_diff_sem']:.2f} | ball_x {s['mean_ball_x_blue_attack']:+.2f} | falls "
-            f"{s['blue_falls_per_match']:.2f}-{s['red_falls_per_match']:.2f} | n={s['matches']}")
+            f"{s['blue_falls_per_match']:.2f}-{s['red_falls_per_match']:.2f} | poss "
+            f"{s.get('blue_possession_share', float('nan')):.2f} | getup s "
+            f"{s.get('blue_getup_s_per_match', 0):.1f}-{s.get('red_getup_s_per_match', 0):.1f} | n={s['matches']}")
+
+
+def add_game_args(ap):
+    ap.add_argument("--walker", default="velstand", help="football/walkers.py name or a 61D->14 policy file")
+    ap.add_argument("--n-per-team", type=int, default=F.N_PER_TEAM)
+    ap.add_argument("--pitch", type=float, nargs=3, metavar=("LENGTH", "WIDTH", "GOAL_W"),
+                    default=(F.FIELD_L, F.FIELD_W, F.GOAL_W))
+    ap.add_argument("--actions", default=None,
+                    help="JSON list of 12 [vx, vy, wz] twists replacing field.ACTIONS (a file path or inline)")
+
+
+def game_kw(a):
+    actions = None
+    if a.actions:
+        actions = json.load(open(a.actions)) if os.path.exists(a.actions) else json.loads(a.actions)
+        actions = tuple(tuple(float(v) for v in t) for t in actions)
+    return dict(walker=a.walker, n_per_team=a.n_per_team,
+                pitch=F.Pitch(length=a.pitch[0], width=a.pitch[1], goal_w=a.pitch[2]), actions=actions)
 
 
 if __name__ == "__main__":
@@ -126,12 +172,12 @@ if __name__ == "__main__":
     ap.add_argument("--duration", type=float, default=120.0)
     ap.add_argument("--seed", type=int, default=7000)
     ap.add_argument("--json", default=None)
+    add_game_args(ap)
     a = ap.parse_args()
     t0 = time.time()
-    s, per = play(a.blue, a.red, a.matches, a.duration, a.seed)
+    s, per = play(a.blue, a.red, a.matches, a.duration, a.seed, **game_kw(a))
     s["wall_s"] = time.time() - t0
-    print(fmt(f"{a.blue} vs {a.red}", s), f"| {s['wall_s']:.0f} s")
+    print(fmt(f"{a.blue} vs {a.red}", s), f"| {s['wall_s']:.0f} s", flush=True)
     if a.json:
-        import os
         os.makedirs(os.path.dirname(a.json) or ".", exist_ok=True)
         json.dump(dict(summary=s, args=vars(a), matches=per), open(a.json, "w"), indent=1)

@@ -1,9 +1,15 @@
-"""GPU-vs-CPU parity probe for football/gpu_physics.py (deterministic: no command delay)."""
+"""GPU-vs-CPU parity probe for football/gpu_physics.py (deterministic: no command delay).
+
+  uv run scripts/football/game/gpu_parity.py [iterations] [ls_iterations]
+"""
+import os
 import sys
 import time
 
-import numpy as np
-import torch
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")   # GPU0 only: GPU1 runs the local LLM
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
 
 from mjlab_microduck.football.gpu_physics import GpuFootballPhysics, GpuPhysicsCfg
 from mjlab_microduck.football.physics import FootballPhysics, PhysicsCfg
@@ -23,7 +29,7 @@ gpu.bam.vin[:] = 7.4
 
 # 1. velstand torch vs onnx on the CPU obs
 o = cpu._ll_obs()
-a_onnx = cpu.ll.run([cpu.ll_out], {cpu.ll_in: o})[0]
+a_onnx = cpu._ll_fn(o)
 a_t = gpu.ll(torch.as_tensor(o, device="cuda:0")).cpu().numpy()
 print("velstand max |diff|:", np.abs(a_onnx - a_t).max(), " |a| max", np.abs(a_onnx).max())
 

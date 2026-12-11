@@ -8,6 +8,8 @@ import argparse
 import os
 import sys
 
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")   # GPU0 only: GPU1 runs the local LLM
+
 import numpy as np
 import torch
 
@@ -31,12 +33,13 @@ def summarize(C, POS, YAW, FALL, dt=0.1, t_from=2.0):
     return {k: np.array(v) for k, v in rows.items()}
 
 
-def run_gpu_twist(reps, T=6.0, device="cuda:0"):
-    cmds = twist_grid()
+def run_gpu_twist(reps, T=6.0, device="cuda:0", walker="velstand", cmds=None):
+    cmds = twist_grid() if cmds is None else list(cmds)
     chunks = [cmds[i:i + N_PER_SIM] for i in range(0, len(cmds), N_PER_SIM)]
     chunks[-1] = chunks[-1] + [(0.0, 0.0, 0.0)] * (N_PER_SIM - len(chunks[-1]))
     W = len(chunks) * reps
-    g = GpuFootballPhysics(GpuPhysicsCfg(num_worlds=W, n_players=N_PER_SIM, walls=False, device=device, seed=1))
+    g = GpuFootballPhysics(GpuPhysicsCfg(num_worlds=W, n_players=N_PER_SIM, walls=False, device=device, seed=1,
+                                         walker=walker))
     starts = torch.tensor([(0.0, 1.0 * (i - N_PER_SIM / 2), 0.0) for i in range(N_PER_SIM)], device=device)
     ball = torch.tensor([[0.0, 50.0]], device=device).expand(W, -1)
     g.reset(torch.arange(W, device=device), players=starts.expand(W, -1, -1).clone(), ball=ball.clone())
@@ -55,7 +58,28 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--reps", type=int, default=16)
     ap.add_argument("--cpu-npz", default="football/calib/twist.npz")
+    ap.add_argument("--walker", default=None,
+                    help="GPU only: measure this walker (football/walkers.py) through the game's 12 actions")
+    ap.add_argument("--json", default=None, help="with --walker: write the table here")
     a = ap.parse_args()
+    if a.walker:
+        from mjlab_microduck.football import field as F
+        res = run_gpu_twist(a.reps, walker=a.walker, cmds=F.ACTIONS)
+        print(f"walker {a.walker}: {a.reps} robots x 6 s per command, mean over t > 2 s (+- 2 SE)")
+        print(f"{'#':>2} {'command vx vy wz':>19} | {'vx':>14} {'vy':>14} {'wz':>14} | falls")
+        rows = []
+        for k, c in enumerate(F.ACTIONS):
+            v = res[tuple(float(x) for x in np.round(np.asarray(c, np.float64), 3))]
+            m, se = v[:, :3].mean(0), 2 * v[:, :3].std(0, ddof=1) / np.sqrt(len(v))
+            print(f"{k:2d} {c[0]:6.2f}{c[1]:6.2f}{c[2]:6.2f}  | " + " ".join(f"{m[i]:+7.3f}+-{se[i]:.3f}" for i in range(3))
+                  + f" | {v[:, 3].mean():.2f}")
+            rows.append(dict(action=k, cmd=list(c), mean=m.tolist(), two_se=se.tolist(), fall_rate=float(v[:, 3].mean()),
+                             n=len(v)))
+        if a.json:
+            import json
+            os.makedirs(os.path.dirname(a.json) or ".", exist_ok=True)
+            json.dump(dict(walker=a.walker, reps=a.reps, rows=rows), open(a.json, "w"), indent=1)
+        sys.exit(0)
     z = np.load(a.cpu_npz)
     cpu = summarize(z["cmd"], z["pos"], z["yaw"], z["fallen"], dt=float(z["dt"]))
     gpu = run_gpu_twist(a.reps)

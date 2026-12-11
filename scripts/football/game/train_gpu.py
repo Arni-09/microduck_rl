@@ -21,12 +21,16 @@ Continue a CPU run (weights + optimizer + iteration counter + schedules):
 Writes football/runs/<run>/{model_<it>.pt, policy.pt, log.csv, cfg.json}.
 """
 import argparse
+import os
+
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")   # GPU0 only: GPU1 runs the local LLM
+
 import csv
 import glob
 import json
 import math
-import os
 import re
+import sys
 import time
 
 import numpy as np
@@ -34,14 +38,17 @@ import torch
 
 from mjlab_microduck.football import field as F
 from mjlab_microduck.football.env import RewardCfg
-from mjlab_microduck.football.gpu_env import GpuEnvCfg, GpuFootballEnv, NPT, N, scripted_team_t
+from mjlab_microduck.football.gpu_env import GpuEnvCfg, GpuFootballEnv, scripted_team_t
 from mjlab_microduck.football.gpu_physics import GpuPhysicsCfg
-from mjlab_microduck.football.obs import ACTOR_DIM, CRITIC_DIM
+from mjlab_microduck.football.obs import actor_dim, critic_dim
 from mjlab_microduck.football.policy import ActorCritic
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gpu_play import add_game_args, game_kw  # noqa: E402
 
-def load_actor(path, dev):
-    net = ActorCritic().to(dev)
+
+def load_actor(path, dev, npt=F.N_PER_TEAM):
+    net = ActorCritic(n_per_team=npt).to(dev)
     net.load_state_dict(torch.load(path, map_location=dev, weights_only=False)["model"])
     net.eval()
     return net
@@ -84,13 +91,18 @@ def main():
                     help="CPU run dir: continue its anchor/entropy schedules and lr from where --init stopped")
     ap.add_argument("--kl-target", type=float, default=0.005)
     ap.add_argument("--device", default="cuda:0")
+    add_game_args(ap)
     a = ap.parse_args()
+    gk = game_kw(a)
+    NPT = a.n_per_team
+    N = 2 * NPT
+    ACTOR_DIM, CRITIC_DIM = actor_dim(NPT), critic_dim(NPT)
 
     dev = torch.device(a.device)
     torch.manual_seed(a.seed)
     gen = torch.Generator(device=dev)
     gen.manual_seed(a.seed + 99)
-    run_dir = os.path.join("football", "runs", a.run_name)
+    run_dir = os.path.join("football", "runs", a.run_name)     # relative to the repo root (run from there)
     os.makedirs(run_dir, exist_ok=True)
 
     ck = torch.load(a.init, map_location=dev, weights_only=False)
@@ -116,13 +128,13 @@ def main():
     with open(os.path.join(run_dir, "cfg.json"), "w") as f:
         json.dump(dict(vars(a), start_iter=start_it), f, indent=1)
 
-    net = ActorCritic().to(dev)
+    net = ActorCritic(n_per_team=NPT).to(dev)
     net.load_state_dict(ck["model"])
     opt = torch.optim.Adam(net.parameters(), lr=a.lr, eps=1e-5)
     if "opt" in ck:
         opt.load_state_dict(ck["opt"])
     lr = a.lr
-    anchor = load_actor(a.anchor, dev) if a.anchor else None
+    anchor = load_actor(a.anchor, dev, NPT) if a.anchor else None
 
     # Past-opponent pool: state dicts on CPU; K slot nets on the GPU.
     pool = []
@@ -134,7 +146,7 @@ def main():
     if a.anchor:
         pool.insert(0, torch.load(a.anchor, map_location="cpu", weights_only=False)["model"])
     pool.append({k: v.detach().cpu().clone() for k, v in net.state_dict().items()})
-    slots = [ActorCritic().to(dev) for _ in range(a.past_slots)]
+    slots = [ActorCritic(n_per_team=NPT).to(dev) for _ in range(a.past_slots)]
     rng = np.random.default_rng(a.seed)
 
     def refill_slots():
@@ -150,8 +162,9 @@ def main():
 
     env = GpuFootballEnv(GpuEnvCfg(
         episode_s=a.episode_s, random_kickoff_prob=a.random_kickoff_prob,
-        reward=RewardCfg(goal=a.w_goal, ball=a.w_ball, approach=a.w_approach, fall=a.w_fall),
-        physics=GpuPhysicsCfg(num_worlds=a.worlds, device=str(dev), seed=a.seed)))
+        reward=RewardCfg(goal=a.w_goal, ball=a.w_ball, approach=a.w_approach, fall=a.w_fall), actions=gk["actions"],
+        physics=GpuPhysicsCfg(num_worlds=a.worlds, device=str(dev), seed=a.seed, walker=gk["walker"],
+                              n_per_team=NPT, pitch=gk["pitch"])))
     W, T = a.worlds, a.horizon
     obs, cobs = env.reset_all()
 
@@ -212,7 +225,7 @@ def main():
                             act[wk] = torch.where(opp_team_mask[wk], ak, act[wk])
                 if (mode == 2).any():
                     st = env.state()
-                    sa = torch.cat([scripted_team_t(st, 0), scripted_team_t(st, 1)], 1)
+                    sa = torch.cat([scripted_team_t(st, 0, env.pitch), scripted_team_t(st, 1, env.pitch)], 1)
                     ws = (mode == 2)[:, None] & opp_team_mask
                     act = torch.where(ws, sa, act)
                 B_obs[t], B_cobs[t], B_act[t], B_logp[t] = obs, cobs, act, logp
@@ -333,7 +346,7 @@ def main():
             pool.append({k: v.detach().cpu().clone() for k, v in net.state_dict().items()})
         if (it + 1) % a.save_every == 0 or it == start_it + a.iters - 1:
             ckp = dict(model=net.state_dict(), opt=opt.state_dict(), iter=it + 1, hidden=(256, 256),
-                       args=vars(a), lr=lr)
+                       args=vars(a), lr=lr, n_per_team=NPT, walker=a.walker)
             torch.save(ckp, os.path.join(run_dir, f"model_{it + 1}.pt"))
             torch.save(ckp, os.path.join(run_dir, "policy.pt"))
 
