@@ -17,8 +17,6 @@ import numpy as np
 from mjlab_microduck.football import field as F
 from mjlab_microduck.football.obs import team_frame
 
-L2, W2 = F.FIELD_L / 2, F.FIELD_W / 2
-
 # Action ids in F.ACTIONS.
 STAND, FWD, FWD_SLOW, FWD_L, FWD_R, FWD_SL, FWD_SR, TURN_L, TURN_R, BACK = range(10)
 
@@ -62,27 +60,28 @@ def goto_action(pos, yaw, target, face=None, arrive=0.08, others=None):
     return FWD
 
 
-def _inside(p, margin=0.12):
-    return abs(p[0]) < L2 - margin and abs(p[1]) < W2 - margin
+def _inside(p, pitch, margin=0.12):
+    return abs(p[0]) < pitch.L2 - margin and abs(p[1]) < pitch.W2 - margin
 
 
-def _push_direction(b, goal):
+def _push_direction(b, goal, pitch=F.DEFAULT_PITCH):
     g = goal - b
     a0 = np.arctan2(g[1], g[0])
     for da in np.radians(np.arange(0, 91, 10)):
         for sgn in ((1,) if da == 0 else (1, -1)):
             a = a0 + sgn * da
             u = np.array([np.cos(a), np.sin(a)])
-            if _inside(b - 0.22 * u):
+            if _inside(b - 0.22 * u, pitch):
                 return u
     return g / (np.linalg.norm(g) + 1e-9)
 
 
-def team_actions(state, team, n_per_team=F.N_PER_TEAM):
+def team_actions(state, team, n_per_team=F.N_PER_TEAM, pitch=F.DEFAULT_PITCH):
     s = team_frame(state, team)
     ids = list(range(team * n_per_team, (team + 1) * n_per_team))
     pos, yaw, fallen = s["pos"], s["yaw"], s["fallen"]
     b = s["ball_pos"]
+    L2, W2 = pitch.L2, pitch.W2
     goal = np.array([L2, 0.0])
     own = np.array([-L2, 0.0])
     acts = {}
@@ -96,7 +95,7 @@ def team_actions(state, team, n_per_team=F.N_PER_TEAM):
     # Attacker: push direction = the one closest to "toward the goal" whose
     # approach point behind the ball is inside the field (near a board the
     # straight line to goal would put the approach point behind the board).
-    u = _push_direction(b, goal)
+    u = _push_direction(b, goal, pitch)
     behind = b - 0.17 * u
     def others(i):
         return np.delete(pos, i, axis=0)
@@ -117,7 +116,8 @@ def team_actions(state, team, n_per_team=F.N_PER_TEAM):
         acts[attacker] = goto_action(p, yaw[attacker], behind, arrive=0.0, others=others(attacker))
 
     if defender is not None:
-        tgt = np.array([-L2 + 0.3, np.clip(0.5 * b[1], -0.25, 0.25)])
+        gm = pitch.goal_w / 2 - 0.05     # the goal mouth (0.25 m)
+        tgt = np.array([-L2 + 0.3, np.clip(0.5 * b[1], -gm, gm)])
         acts[defender] = goto_action(pos[defender], yaw[defender], tgt, face=b, others=others(defender))
     for k, i in enumerate(supporters):
         tgt = np.array([np.clip(b[0] - 0.5, -L2 + 0.4, L2 - 0.4),
@@ -126,5 +126,5 @@ def team_actions(state, team, n_per_team=F.N_PER_TEAM):
     return np.array([acts[i] for i in ids])
 
 
-def all_actions(state, n_per_team=F.N_PER_TEAM):
-    return np.concatenate([team_actions(state, 0, n_per_team), team_actions(state, 1, n_per_team)])
+def all_actions(state, n_per_team=F.N_PER_TEAM, pitch=F.DEFAULT_PITCH):
+    return np.concatenate([team_actions(state, 0, n_per_team, pitch), team_actions(state, 1, n_per_team, pitch)])

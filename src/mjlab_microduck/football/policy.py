@@ -8,7 +8,7 @@ import torch.nn as nn
 
 from mjlab_microduck.football import field as F
 from mjlab_microduck.football import scripted
-from mjlab_microduck.football.obs import ACTOR_DIM, CRITIC_DIM
+from mjlab_microduck.football.obs import actor_dim, critic_dim
 
 
 def mlp(i, o, h=(256, 256)):
@@ -21,10 +21,14 @@ def mlp(i, o, h=(256, 256)):
 
 
 class ActorCritic(nn.Module):
-    def __init__(self, hidden=(256, 256)):
+    """One network per team size (the obs width depends on it): n_per_team is stored in
+    checkpoints as `n_per_team` (absent = 3, the bare-agent runs)."""
+
+    def __init__(self, hidden=(256, 256), n_per_team=F.N_PER_TEAM):
         super().__init__()
-        self.actor = mlp(ACTOR_DIM, F.N_ACTIONS, hidden)
-        self.critic = mlp(CRITIC_DIM, 1, hidden)
+        self.n_per_team = n_per_team
+        self.actor = mlp(actor_dim(n_per_team), F.N_ACTIONS, hidden)
+        self.critic = mlp(critic_dim(n_per_team), 1, hidden)
         nn.init.zeros_(self.actor[-1].bias)
         self.actor[-1].weight.data.mul_(0.01)
 
@@ -99,7 +103,7 @@ class RandomCtl(TeamController):
 class NetController(TeamController):
     def __init__(self, path, greedy=True, device="cpu"):
         ck = torch.load(path, map_location=device, weights_only=False)
-        self.net = ActorCritic(tuple(ck.get("hidden", (256, 256))))
+        self.net = ActorCritic(tuple(ck.get("hidden", (256, 256))), ck.get("n_per_team", F.N_PER_TEAM))
         self.net.load_state_dict(ck["model"])
         self.net.eval()
         self.greedy = greedy

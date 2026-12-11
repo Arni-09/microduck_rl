@@ -16,14 +16,24 @@ import numpy as np
 
 from mjlab_microduck.football import field as F
 
-L2, W2 = F.FIELD_L / 2, F.FIELD_W / 2
-POS_SCALE = 1.0 / L2
+POS_SCALE = 1.0 / (F.FIELD_L / 2)     # fixed, also on other pitches
 VEL_SCALE = 1.0 / 0.2
 BALL_VEL_SCALE = 1.0 / 0.5
 
-ACTOR_DIM = 2 + 2 + 2 + 1 + 3 + 2 + 2 + 2 + 2 + 2 + 2 * 6 + 3 * 6 + F.N_ACTIONS
-CRITIC_EXTRA = 6 * 5 + 4 + 3
-CRITIC_DIM = ACTOR_DIM + CRITIC_EXTRA
+
+
+def actor_dim(n_per_team=F.N_PER_TEAM):
+    """Own state (20) + 6 per other teammate + 6 per opponent + previous action one-hot."""
+    return 2 + 2 + 2 + 1 + 3 + 2 + 2 + 2 + 2 + 2 + (n_per_team - 1) * 6 + n_per_team * 6 + F.N_ACTIONS
+
+
+def critic_dim(n_per_team=F.N_PER_TEAM):
+    """Actor obs + global block (5 per player + ball 4) + one-hot player index in the team."""
+    return actor_dim(n_per_team) + 2 * n_per_team * 5 + 4 + n_per_team
+
+
+ACTOR_DIM = actor_dim()      # 62 for 3v3: the default game
+CRITIC_DIM = critic_dim()    # 99
 
 
 def team_frame(state, team):
@@ -44,14 +54,14 @@ def _rot(c, s, v):
     return np.stack([c * v[..., 0] + s * v[..., 1], -s * v[..., 0] + c * v[..., 1]], -1)
 
 
-def build_obs(state, prev_actions, n_per_team=F.N_PER_TEAM):
+def build_obs(state, prev_actions, n_per_team=F.N_PER_TEAM, pitch=F.DEFAULT_PITCH):
     """state: world-frame dict (pos (n,2), yaw (n,), vel (n,2), fallen (n,), ball_pos (2,),
     ball_vel (2,)); prev_actions (n,) ints. Returns actor (n, ACTOR_DIM), critic (n, CRITIC_DIM)."""
     n = 2 * n_per_team
-    actor = np.zeros((n, ACTOR_DIM), dtype=np.float32)
-    critic = np.zeros((n, CRITIC_DIM), dtype=np.float32)
-    opp_goal = np.array([L2, 0.0])
-    own_goal = np.array([-L2, 0.0])
+    actor = np.zeros((n, actor_dim(n_per_team)), dtype=np.float32)
+    critic = np.zeros((n, critic_dim(n_per_team)), dtype=np.float32)
+    opp_goal = np.array([pitch.L2, 0.0])
+    own_goal = np.array([-pitch.L2, 0.0])
     for team in (0, 1):
         s = team_frame(state, team)
         mates = list(range(team * n_per_team, (team + 1) * n_per_team))
@@ -85,7 +95,7 @@ def build_obs(state, prev_actions, n_per_team=F.N_PER_TEAM):
             onehot[int(prev_actions[i])] = 1.0
             a = np.concatenate([np.array(o, dtype=np.float32), onehot])
             actor[i] = a
-            ident = np.zeros(3, dtype=np.float32)
+            ident = np.zeros(n_per_team, dtype=np.float32)
             ident[k] = 1.0
             critic[i] = np.concatenate([a, glob, ident])
     return actor, critic

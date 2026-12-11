@@ -15,8 +15,9 @@ Per physics step (200 Hz), exactly as physics.py / scripts/infer_policy.py:
      math is a literal torch port of bam.model.Model.compute_frictions (the CPU
      path), including its sign-gated quadratic term;
   3. mjwarp step.
-Per low-level step (50 Hz): velstand (the deployed 61D -> 14 ONNX, loaded into
-an equivalent torch MLP) on all robots of all worlds in one batch.
+Per low-level step (50 Hz): the walker (default velstand, the deployed 61D -> 14
+ONNX, loaded into an equivalent torch MLP; any walker of football/walkers.py) on
+all robots of all worlds in one batch, plus an optional get-up policy.
 
 Tensors are (W, ...) over worlds; robots are (W, R) with R = 6.
 """
@@ -31,7 +32,8 @@ import numpy as np
 import torch
 
 from mjlab_microduck.football import field as F
-from mjlab_microduck.football.physics import DEFAULT_LL_POLICY, FALL_UP_Z, IP, FootballPhysics, PhysicsCfg
+from mjlab_microduck.football import walkers
+from mjlab_microduck.football.physics import FALL_UP_Z, IP, FootballPhysics, PhysicsCfg
 
 _FRICTION_DOF = int(mujoco.mjtConstraint.mjCNSTR_FRICTION_DOF)
 
@@ -43,7 +45,8 @@ class GpuPhysicsCfg:
     n_per_team: int = F.N_PER_TEAM
     n_players: int | None = None          # override 2 * n_per_team (calibration)
     walls: bool = True
-    ll_policy: str = DEFAULT_LL_POLICY
+    walker: str = "velstand"              # walkers.WALKERS name, a WalkerSpec, or a 61D->14 policy file
+    pitch: F.Pitch = F.DEFAULT_PITCH
     vin_range: tuple = IP.BAM_VIN_RANGE
     vin_drop_gain: float = 0.1
     command_delay: bool = True
@@ -58,43 +61,8 @@ class GpuPhysicsCfg:
     njmax: int = 640                      # constraint rows per world
 
 
-class TorchVelstand(torch.nn.Module):
-    """velstand.onnx (obs normalizer + 61-512-256-128-14 ELU MLP) as a torch module."""
-
-    def __init__(self, path):
-        super().__init__()
-        import onnx
-        from onnx import numpy_helper
-        m = onnx.load(path)
-        W = {t.name: torch.as_tensor(numpy_helper.to_array(t).copy()) for t in m.graph.initializer}
-        ops = [n.op_type for n in m.graph.node]
-        assert ops == ["Sub", "Div", "Gemm", "Elu", "Gemm", "Elu", "Gemm", "Elu", "Gemm"], ops
-        for n in m.graph.node:
-            if n.op_type == "Gemm":
-                at = {a.name: a for a in n.attribute}
-                assert at["transB"].i == 1 and ("alpha" not in at or at["alpha"].f == 1.0)
-            if n.op_type == "Elu":
-                at = {a.name: a for a in n.attribute}
-                assert "alpha" not in at or at["alpha"].f == 1.0
-        div_name = m.graph.node[1].input[1]
-        self.register_buffer("mean", W["obs_normalizer._mean"].float().reshape(-1))
-        self.register_buffer("div", W[div_name].float().reshape(-1))
-        self.lin = torch.nn.ModuleList()
-        for k in (0, 2, 4, 6):
-            w, b = W[f"mlp.{k}.weight"].float(), W[f"mlp.{k}.bias"].float()
-            lin = torch.nn.Linear(w.shape[1], w.shape[0])
-            lin.weight.data.copy_(w)
-            lin.bias.data.copy_(b)
-            self.lin.append(lin)
-
-    @torch.no_grad()
-    def forward(self, obs):
-        x = (obs - self.mean) / self.div
-        for i, lin in enumerate(self.lin):
-            x = lin(x)
-            if i < 3:
-                x = torch.nn.functional.elu(x)
-        return x
+# velstand.onnx as a torch module (the walker loader handles any 61D -> 14 walker).
+TorchVelstand = walkers.MlpPolicy.from_onnx
 
 
 class TorchBam:
@@ -181,9 +149,10 @@ class GpuFootballPhysics:
         self.gen.manual_seed(cfg.seed)
         # The CPU match builds the model (scene + BAM spec edits + armature) and all
         # the index maps; reuse it verbatim so both simulate the same thing.
+        self.walker = walkers.resolve_walker(cfg.walker)
         self.cpu = cpu = FootballPhysics(PhysicsCfg(
-            n_per_team=cfg.n_per_team, ll_policy=cfg.ll_policy, walls=cfg.walls,
-            n_players=cfg.n_players, seed=cfg.seed))
+            n_per_team=cfg.n_per_team, ll_policy=self.walker.walk, walls=cfg.walls,
+            n_players=cfg.n_players, seed=cfg.seed, pitch=cfg.pitch))
         self.n = R = cpu.n
         mjm = cpu.model
         # Viscous BAM friction is a constant: write it once into the shared model.
@@ -233,7 +202,14 @@ class GpuFootballPhysics:
         self.qpos0 = torch.as_tensor(mjm.qpos0, dtype=torch.float32, device=dev)
 
         self.bam = TorchBam(cpu.bam.bam, cpu, W, dev)
-        self.ll = TorchVelstand(cfg.ll_policy).to(dev)
+        self.ll = walkers.load_policy(self.walker.walk).to(dev)
+        # Optional get-up policy: runs a robot while it leans past getup_on_deg, until it
+        # is back under getup_off_deg (hysteresis); zero command block meanwhile.
+        self.getup = walkers.load_policy(self.walker.getup).to(dev) if self.walker.getup else None
+        self._cos_on = math.cos(math.radians(self.walker.getup_on_deg))
+        self._cos_off = math.cos(math.radians(self.walker.getup_off_deg))
+        self.recovering = torch.zeros((W, R), dtype=torch.bool, device=dev)
+        self.recover_steps = torch.zeros((W, R), device=dev)    # 50 Hz steps run by the get-up policy
         self.min_lag, self.max_lag = IP.BAM_DELAY_MIN_LAG, IP.BAM_DELAY_MAX_LAG
         self.hist = torch.zeros((W, R, self.max_lag + 1, self.J), device=dev)
         self.command = torch.zeros((W, R, self.J), device=dev)
@@ -253,7 +229,8 @@ class GpuFootballPhysics:
 
     def kickoff_positions(self, k):
         """(k, R, 3) kickoff formation + noise (team 1 mirrored through the centre)."""
-        form = torch.as_tensor(F.KICKOFF_FORMATION[: self.cfg.n_per_team], dtype=torch.float32, device=self.device)
+        form = torch.as_tensor(F.kickoff_formation(self.cfg.n_per_team, self.cfg.pitch), dtype=torch.float32,
+                               device=self.device)
         base = torch.cat([form, torch.stack([-form[:, 0], -form[:, 1], form[:, 2] + math.pi], 1)], 0)
         noise = torch.cat([self.randn(k, self.n, 2) * self.cfg.kickoff_noise, self.randn(k, self.n, 1) * 0.15], -1)
         return base.unsqueeze(0) + noise
@@ -309,6 +286,7 @@ class GpuFootballPhysics:
         self.hist[env_ids] = tgt.unsqueeze(2).expand(-1, -1, self.max_lag + 1, -1)
         self.sim.forward()
         self.last_action[env_ids] = 0.0
+        self.recovering[env_ids] = False
         self.twist[env_ids] = 0.0
         self.prev_xy[env_ids] = players[..., :2]
         self.vel_est[env_ids] = 0.0
@@ -349,7 +327,16 @@ class GpuFootballPhysics:
                           self.qvel[:, self.pv], self.last_action, cmd], -1)
 
     def ll_step(self):
-        a = self.ll(self._ll_obs())
+        obs = self._ll_obs()
+        a = self.ll(obs)
+        if self.getup is not None:
+            up = -obs[..., 5]                                    # cos(tilt) = -projected gravity z
+            self.recovering = torch.where(self.recovering, up < self._cos_off, up < self._cos_on)
+            if self.recovering.any():
+                og = obs.clone()
+                og[..., walkers.CMD_SLICE] = 0.0
+                a = torch.where(self.recovering[..., None], self.getup(og), a)
+                self.recover_steps += self.recovering.float()
         self.last_action = a
         tgt = self._full_targets(self.default_pose + a)
         if self.cfg.command_delay:
@@ -376,7 +363,7 @@ class GpuFootballPhysics:
             if callback is not None:
                 callback(self)
             b = self.ball_xy()
-            g = goal_scored_t(b[:, 0], b[:, 1])
+            g = goal_scored_t(b[:, 0], b[:, 1], self.cfg.pitch)
             goal = torch.where(goal == 0, g, goal)
         xy = self.qpos[:, self.fq[:, None] + torch.arange(2, device=self.device)]
         self.vel_est = (xy - self.prev_xy) / (0.02 * n_ll)
@@ -398,8 +385,8 @@ class GpuFootballPhysics:
         return self.qpos[:, self.fq + 2]
 
 
-def goal_scored_t(bx, by):
-    inside = torch.abs(by) < F.GOAL_W / 2
-    pos = inside & (bx > F.FIELD_L / 2 + F.BALL_R)
-    neg = inside & (bx < -F.FIELD_L / 2 - F.BALL_R)
+def goal_scored_t(bx, by, pitch=F.DEFAULT_PITCH):
+    inside = torch.abs(by) < pitch.goal_w / 2
+    pos = inside & (bx > pitch.L2 + F.BALL_R)
+    neg = inside & (bx < -pitch.L2 - F.BALL_R)
     return pos.long() - neg.long()

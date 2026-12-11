@@ -28,10 +28,11 @@ import onnxruntime as ort
 
 from mjlab_microduck import bam_servos
 from mjlab_microduck.football import field as F
+from mjlab_microduck.football import walkers
 
 _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 ROBOT_XML = os.path.join(_REPO, "src/mjlab_microduck/robot/microduck/robot_groundcontact.xml")
-DEFAULT_LL_POLICY = os.path.join(_REPO, "football/policies/velstand.onnx")
+DEFAULT_LL_POLICY = walkers.WALKERS["velstand"].walk     # repo-relative
 
 
 def _load_infer_module():
@@ -74,7 +75,7 @@ def _add_box(body, name, pos, half, rgba, collide=True):
     return g
 
 
-def build_spec(n_players: int, walls: bool = True) -> mujoco.MjSpec:
+def build_spec(n_players: int, walls: bool = True, pitch: F.Pitch = F.DEFAULT_PITCH) -> mujoco.MjSpec:
     spec = mujoco.MjSpec()
     spec.option.timestep = 0.005
     spec.visual.global_.offwidth = 1280
@@ -90,14 +91,14 @@ def build_spec(n_players: int, walls: bool = True) -> mujoco.MjSpec:
     floor = wb.add_geom()
     floor.name = "floor"
     floor.type = mujoco.mjtGeom.mjGEOM_PLANE
-    floor.size = [F.FIELD_L / 2 + 0.6, F.FIELD_W / 2 + 0.5, 0.05]
+    floor.size = [pitch.L2 + 0.6, pitch.W2 + 0.5, 0.05]
     floor.material = "grass"
     light = wb.add_light()
     light.pos = [0, 0, 4]
     light.dir = [0, 0, -1]
     light.type = mujoco.mjtLightType.mjLIGHT_DIRECTIONAL
 
-    L2, W2, G2, D, H, T = F.FIELD_L / 2, F.FIELD_W / 2, F.GOAL_W / 2, F.GOAL_DEPTH, F.WALL_H, F.WALL_T
+    L2, W2, G2, D, H, T = pitch.L2, pitch.W2, pitch.goal_w / 2, pitch.goal_depth, pitch.wall_h, pitch.wall_t
     white, grey = [1, 1, 1, 1], [0.85, 0.85, 0.85, 1]
     # Field lines (visual only, 1 mm proud of the floor).
     lw = 0.01
@@ -180,6 +181,7 @@ class PhysicsCfg:
     kickoff_noise: float = 0.05              # m, position noise of the kickoff formation
     walls: bool = True                       # False: open floor (calibration)
     n_players: int | None = None             # override 2 * n_per_team (calibration)
+    pitch: F.Pitch = F.DEFAULT_PITCH
 
 
 class VecBam:
@@ -274,7 +276,7 @@ class FootballPhysics:
         self.cfg = cfg
         self.rng = np.random.default_rng(cfg.seed)
         self.n = cfg.n_players or 2 * cfg.n_per_team
-        spec = build_spec(self.n, walls=cfg.walls)
+        spec = build_spec(self.n, walls=cfg.walls, pitch=cfg.pitch)
 
         # BAM actuators: convert every robot's position actuators into torque motors
         # (bam.mjlab.BamActuator.edit_spec / infer_policy.load_mujoco_with_bam).
@@ -319,14 +321,23 @@ class FootballPhysics:
                       if cfg.command_delay else None)
 
         # Low-level policy (legacy 61D -> 14: the mouth is held closed), batched over robots.
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = 1      # many matches run in parallel worker processes
-        so.inter_op_num_threads = 1
-        self.ll = _batched_onnx(cfg.ll_policy, so)
-        self.ll_in = self.ll.get_inputs()[0].name
-        self.ll_out = self.ll.get_outputs()[0].name
-        n_act = int(self.ll.get_outputs()[0].shape[-1])
-        assert n_act == 14, f"expected the legacy 61D->14 velstand, got {n_act} actions"
+        # ONNX runs in onnxruntime (the reference path the bare-agent results used); an
+        # rsl_rl checkpoint runs as a CPU torch module (football/walkers.py). No get-up
+        # policy on the CPU path: it is the parity reference, the GPU game has it.
+        ll_path = walkers.repo_path(cfg.ll_policy)
+        if ll_path.endswith(".onnx"):
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = 1      # many matches run in parallel worker processes
+            so.inter_op_num_threads = 1
+            sess = _batched_onnx(ll_path, so)
+            n_act = int(sess.get_outputs()[0].shape[-1])
+            assert n_act == 14, f"expected a legacy 61D->14 walker, got {n_act} actions"
+            ll_in, ll_out = sess.get_inputs()[0].name, sess.get_outputs()[0].name
+            self._ll_fn = lambda o: sess.run([ll_out], {ll_in: o})[0]
+        else:
+            import torch
+            net = walkers.load_policy(ll_path)
+            self._ll_fn = lambda o: net(torch.as_tensor(o)).numpy()
 
         m = self.model
         self.mouth_target = IP.MOUTH_CLOSED
@@ -392,7 +403,7 @@ class FootballPhysics:
     def kickoff_positions(self):
         out = []
         for team in (0, 1):
-            for (x, y, yaw) in F.KICKOFF_FORMATION[: self.cfg.n_per_team]:
+            for (x, y, yaw) in F.kickoff_formation(self.cfg.n_per_team, self.cfg.pitch):
                 nx, ny = self.rng.normal(0, self.cfg.kickoff_noise, 2)
                 nyaw = self.rng.normal(0, 0.15)
                 if team == 0:
@@ -424,7 +435,7 @@ class FootballPhysics:
 
     def ll_step(self):
         """One 50 Hz low-level step: velstand on every robot, then 4 physics steps."""
-        a = self.ll.run([self.ll_out], {self.ll_in: self._ll_obs()})[0]
+        a = self._ll_fn(self._ll_obs())
         self.last_action[:] = a
         tgt = self._full_targets(self.default_pose + a)
         if self.delay is not None:
@@ -448,7 +459,7 @@ class FootballPhysics:
             if callback is not None:
                 callback(self)
             b = self.data.qpos[self.ball_q:self.ball_q + 2]
-            goal = F.goal_scored(b[0], b[1])
+            goal = F.goal_scored(b[0], b[1], self.cfg.pitch)
             if goal:
                 break
         xy = np.array([self.data.qpos[ix["fq"]:ix["fq"] + 2] for ix in self.idx])

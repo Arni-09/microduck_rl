@@ -26,8 +26,6 @@ from mjlab_microduck.football import field as F
 from mjlab_microduck.football.obs import build_obs, team_frame
 from mjlab_microduck.football.physics import FootballPhysics, PhysicsCfg
 
-L2 = F.FIELD_L / 2
-
 
 @dataclass
 class RewardCfg:
@@ -56,6 +54,7 @@ class FootballEnv:
         self.rng = self.phys.rng
         self.n = self.phys.n
         self.npt = cfg.physics.n_per_team
+        self.pitch = cfg.physics.pitch
         self.max_steps = int(round(cfg.episode_s / F.HL_DT))
         self.prev_actions = np.zeros(self.n, dtype=np.int64)
         self.score = np.zeros(2, dtype=np.int64)
@@ -63,16 +62,17 @@ class FootballEnv:
     # ------------------------------------------------------------------
     def _random_layout(self):
         """Scattered players and ball: diverse game situations from step 0."""
+        L2, W2 = self.pitch.L2, self.pitch.W2
         pts = []
         for i in range(self.n):
             for _ in range(100):
                 p = np.array([self.rng.uniform(-L2 + 0.2, L2 - 0.2),
-                              self.rng.uniform(-F.FIELD_W / 2 + 0.2, F.FIELD_W / 2 - 0.2)])
+                              self.rng.uniform(-W2 + 0.2, W2 - 0.2)])
                 if all(np.linalg.norm(p - q[:2]) > 0.3 for q in pts):
                     break
             pts.append(np.array([p[0], p[1], self.rng.uniform(-np.pi, np.pi)]))
         for _ in range(100):
-            ball = np.array([self.rng.uniform(-L2 + 0.3, L2 - 0.3), self.rng.uniform(-0.8, 0.8)])
+            ball = np.array([self.rng.uniform(-L2 + 0.3, L2 - 0.3), self.rng.uniform(-W2 + 0.2, W2 - 0.2)])
             if all(np.linalg.norm(ball - q[:2]) > 0.2 for q in pts):
                 break
         return np.array(pts), ball
@@ -96,7 +96,7 @@ class FootballEnv:
 
     def observe(self):
         self._state = self.phys.state()
-        return build_obs(self._state, self.prev_actions, self.npt)
+        return build_obs(self._state, self.prev_actions, self.npt, self.pitch)
 
     def state(self):
         return self._state
@@ -107,7 +107,7 @@ class FootballEnv:
         out_b, out_a = np.zeros(2), np.zeros(2)
         for team in (0, 1):
             s = team_frame(st, team)
-            out_b[team] = -np.linalg.norm(s["ball_pos"] - np.array([L2, 0.0]))
+            out_b[team] = -np.linalg.norm(s["ball_pos"] - np.array([self.pitch.L2, 0.0]))
             ids = slice(team * self.npt, (team + 1) * self.npt)
             d = np.linalg.norm(s["pos"][ids] - s["ball_pos"], axis=1) + 5.0 * s["fallen"][ids]
             out_a[team] = -d.min()
@@ -139,7 +139,7 @@ class FootballEnv:
             # potentials start a new chain (the jump across the reset is not paid).
             phi_b, phi_a = self._phi
             for team in (0, 1):
-                tgt = 0.0 if team == scorer else -F.FIELD_L
+                tgt = 0.0 if team == scorer else -self.pitch.length
                 r[team_of == team] += rc.ball * (rc.gamma * tgt - phi_b[team])
             self._kickoff(random_ok=False)
         else:
