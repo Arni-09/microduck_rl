@@ -50,8 +50,10 @@ from .microduck_ball_kick_env_cfg import (
     make_microduck_ball_kick_env_cfg,
     make_microduck_ball_kick_see_env_cfg,
     make_microduck_ball_kick_aim_env_cfg,
+    make_microduck_ball_kick_aim_dirgate_env_cfg,
     MicroduckBallKickAimRlCfg,
     MicroduckBallKickAimWalkStartRlCfg,
+    MicroduckBallKickAimWalkStartDirGateRlCfg,
     MicroduckBallKickRlCfg,
     MicroduckBallKickSeeRlCfg,
     MicroduckBallKickLeftRlCfg,
@@ -231,6 +233,15 @@ register_mjlab_task(
     env_cfg=make_microduck_ball_kick_aim_env_cfg(walk_start=True),
     play_env_cfg=make_microduck_ball_kick_aim_env_cfg(play=True, walk_start=True),
     rl_cfg=MicroduckBallKickAimWalkStartRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+# DirGate: WalkStart with the miss priced by a Gaussian direction gate on the kick pay (replaces ball_lateral_speed)
+# + the production-model handover bank (kick-aim v2, card t_10eb33e0).
+register_mjlab_task(
+    task_id="Mjlab-BallKickAimWalkStartDirGate-Flat-MicroDuck",
+    env_cfg=make_microduck_ball_kick_aim_dirgate_env_cfg(),
+    play_env_cfg=make_microduck_ball_kick_aim_dirgate_env_cfg(play=True),
+    rl_cfg=MicroduckBallKickAimWalkStartDirGateRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

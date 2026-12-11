@@ -4,6 +4,7 @@
   uv run scripts/football/episodic_exam.py kick-see <ckpt.pt>          # BallKickSee (right foot, sees the ball offset)
   uv run scripts/football/episodic_exam.py kick-aim <ckpt.pt> [--walk]  # BallKickAim rows (ball error + aim); --walk: every
                                                                # robot starts from a recorded walker handover state
+                                                               # (KICK_BANK=<file.pt>: another bank than AIM_BANK)
   uv run scripts/football/episodic_exam.py getup <ckpt.pt>
 
 kick:  the ball is placed off its trained spot by a fixed error per row (the line-up error a scripted
@@ -63,6 +64,8 @@ def kick(ckpt, foot, see=False, aim=False, walk=False):
         cfg = make_microduck_ball_kick_aim_env_cfg(play=True, walk_start=walk)
         if walk:
             cfg.events["walk_start"].params["prob"] = 1.0
+            if os.environ.get("KICK_BANK"):  # another handover bank than the cfg's AIM_BANK (repo-relative or absolute)
+                cfg.events["walk_start"].params["bank_path"] = os.environ["KICK_BANK"]
         aim_rad = torch.deg2rad(torch.tensor([r[2] for r in rows])).repeat_interleave(REPS, 0)
 
         def fixed_aim(env, env_ids, **_):  # this robot's row aim instead of a random one
@@ -116,7 +119,7 @@ def kick(ckpt, foot, see=False, aim=False, walk=False):
     travel = d.norm(dim=1)
     ang = torch.rad2deg(torch.atan2(kdir[:, 0] * d[:, 1] - kdir[:, 1] * d[:, 0], (kdir * d).sum(1)))
     print(f"\nkick exam  {ckpt}  foot={foot}  ({REPS} robots per row, {KICK_STEPS / 50:.1f} s, no pushes"
-          f"{', walker-handover starts' if walk else ''})")
+          f"{', walker-handover starts from ' + os.environ.get('KICK_BANK', 'AIM_BANK') if walk else ''})")
     print(f"{'ball error fwd/left':>20} {'aim':>5} {'travel':>8} {'dir err (+=left)':>17} {'|err| max':>9} {'falls':>6} {'crouched':>8}  result")
     ok_all = True
     for i, (ex, ey, *ad) in enumerate(rows):

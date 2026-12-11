@@ -784,6 +784,30 @@ def make_microduck_ball_kick_aim_env_cfg(play: bool = False, walk_start: bool = 
     return cfg
 
 
+# ── BallKickAimWalkStartDirGate: B's task with the miss priced by a Gaussian direction gate (card t_10eb33e0) ──
+# Why (kick B@999 on the production model, kick-aim --walk, new bank): ball dir ≈ +2..5° + 0.7·aim → leftward offset,
+# a rightward aim −15° lands at −9°, +4 cm & aim −15° misses by +18..22°. Diagnosis (notebook, 2026-12-10): the kick
+# goes along the trunk at contact plus a foot-vs-trunk angle the policy sets from the aim; both A and B regress toward
+# the "natural" left-of-centre right-foot kick because ball_lateral_speed prices every degree at a flat ~1.6% of the
+# kick pay (a 10° miss keeps 83% of the reward), and the run was flat on it (plateau).
+# ONE change: ball_lateral_speed removed, the kick pay itself gated by direction (ball_forward_velocity_aimed:
+#   floor 0.3 + 0.7·exp(−(e/12°)²)) → 5° keeps 88%, 10° 61%, 15° 39%, ≥20° ~29% (never below a no-kick).
+# Data swap (not a reward change): walker handover bank → the production-model recording from the adopted walker.
+AIM_DIR_STD_DEG = 12.0
+AIM_DIR_FLOOR = 0.3
+AIM_BANK_NEWMODEL = "src/mjlab_microduck/tasks/data/kick_handover_states_avgvx_newmodel.pt"
+
+
+def make_microduck_ball_kick_aim_dirgate_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_ball_kick_aim_env_cfg(play=play, walk_start=True)
+    cfg.events["walk_start"].params["bank_path"] = AIM_BANK_NEWMODEL
+    del cfg.rewards["ball_lateral_speed"]
+    r = cfg.rewards["ball_forward_velocity"]
+    r.func = microduck_mdp.ball_forward_velocity_aimed
+    r.params = {**r.params, "dir_std_deg": AIM_DIR_STD_DEG, "floor": AIM_DIR_FLOOR}
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 def _ball_kick_rl_cfg(kick_foot: str) -> RslRlOnPolicyRunnerCfg:
@@ -842,4 +866,8 @@ MicroduckBallKickAimRlCfg = dataclasses.replace(
 MicroduckBallKickAimWalkStartRlCfg = dataclasses.replace(
     MicroduckBallKickRlCfg, experiment_name="ball_kick_aim_walkstart", run_name="ball_kick_aim_walkstart",
     max_iterations=1000,
+)
+MicroduckBallKickAimWalkStartDirGateRlCfg = dataclasses.replace(
+    MicroduckBallKickRlCfg, experiment_name="ball_kick_aim_walkstart_dirgate", run_name="ball_kick_aim_walkstart_dirgate",
+    max_iterations=300, save_interval=50,
 )

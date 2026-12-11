@@ -6675,6 +6675,32 @@ def ball_lateral_speed(env: ManagerBasedRlEnv, asset_name: str = "ball", max_spe
     return torch.nan_to_num(lat.abs(), nan=0.0).clamp(0.0, max_speed)
 
 
+def ball_forward_velocity_aimed(
+    env: ManagerBasedRlEnv,
+    asset_name: str = "ball",
+    max_speed: float = 1.0,
+    dir_std_deg: float = 12.0,
+    floor: float = 0.3,
+) -> torch.Tensor:
+    """``ball_forward_velocity`` × a direction gate: floor + (1 − floor) · exp(−(e / dir_std)²), e = angle between the
+    ball's XY velocity and the (aim-rotated) kick direction.
+
+    BallKickAimWalkStartDirGate (card t_10eb33e0): replaces the linear ``ball_lateral_speed`` cost, which priced every
+    degree of miss at a flat ~1.6% of the kick pay — B@999 settled at ball dir ≈ +2° + 0.7·aim (leftward offset, aim
+    followed at 70%). The Gaussian puts the price where the errors are (≈4–5%/deg at 5–10°); the floor keeps a kick
+    that misses by 20–40° worth more than no kick (with the overshoot cost, a gate going to 0 would make "don't kick /
+    kick softly" the answer whenever the aim is hard). Positive reward → positive weight.
+    """
+    ball: Entity = env.scene[asset_name]
+    v = ball.data.root_link_lin_vel_w[:, :2]
+    kd = _ball_kick_dir(env)
+    fwd = (v * kd).sum(dim=1)
+    lat = v[:, 1] * kd[:, 0] - v[:, 0] * kd[:, 1]
+    e = torch.atan2(lat, fwd)
+    gate = floor + (1.0 - floor) * torch.exp(-(e / math.radians(dir_std_deg)) ** 2)
+    return torch.nan_to_num(fwd.clamp(0.0, max_speed) * gate, nan=0.0)
+
+
 def single_foot_grounded_reward(
     env: ManagerBasedRlEnv,
     sensor_name: str,
