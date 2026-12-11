@@ -44,3 +44,6 @@ ckpts
 src/mjlab_microduck/robot/microduck_bak/
 src/mjlab_microduck/robot/microduck_fullexport/
 media/
+
+# football game artifacts (runs, policies, evals, media): local only
+/football/

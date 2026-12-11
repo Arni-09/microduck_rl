@@ -1,0 +1,405 @@
+"""Full-physics 3v3 football on the GPU: MuJoCo Warp, thousands of matches at once.
+
+This is a port of football/physics.py (CPU MuJoCo, one match per process) and
+must stay behaviourally equivalent to it. Every world holds the SAME compiled
+model the CPU version builds (six microducks + ball + walls, BAM motor-mode
+actuators, armature, stiff friction constraints): FootballPhysics() is
+constructed once on the CPU and its MjModel is handed to mjlab's Simulation.
+
+Per physics step (200 Hz), exactly as physics.py / scripts/infer_policy.py:
+  1. command delay: each robot's firmware sees the target from `lag` steps ago,
+     lag ~ U{3..6} redrawn per robot per step;
+  2. BAM M6 XL330 (all-plastic gears) in torch: firmware P-control -> voltage ->
+     DC-motor torque, per-robot battery with load-dependent sag; then the BAM
+     friction budget written into the per-world dof_frictionloss. The friction
+     math is a literal torch port of bam.model.Model.compute_frictions (the CPU
+     path), including its sign-gated quadratic term;
+  3. mjwarp step.
+Per low-level step (50 Hz): velstand (the deployed 61D -> 14 ONNX, loaded into
+an equivalent torch MLP) on all robots of all worlds in one batch.
+
+Tensors are (W, ...) over worlds; robots are (W, R) with R = 6.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import mujoco
+import numpy as np
+import torch
+
+from mjlab_microduck.football import field as F
+from mjlab_microduck.football.physics import DEFAULT_LL_POLICY, FALL_UP_Z, IP, FootballPhysics, PhysicsCfg
+
+_FRICTION_DOF = int(mujoco.mjtConstraint.mjCNSTR_FRICTION_DOF)
+
+
+@dataclass
+class GpuPhysicsCfg:
+    num_worlds: int = 1024
+    device: str = "cuda:0"
+    n_per_team: int = F.N_PER_TEAM
+    n_players: int | None = None          # override 2 * n_per_team (calibration)
+    walls: bool = True
+    ll_policy: str = DEFAULT_LL_POLICY
+    vin_range: tuple = IP.BAM_VIN_RANGE
+    vin_drop_gain: float = 0.1
+    command_delay: bool = True
+    kickoff_noise: float = 0.05
+    seed: int = 0
+    # Solver: Newton. velstand was trained in mjlab's velocity env with 10 / 20
+    # iterations; the CPU match uses MuJoCo's 100 / 50. Both track the CPU match
+    # equally closely (scripts/football/game/gpu_parity.py) and 10 / 20 is 25% faster.
+    iterations: int = 10
+    ls_iterations: int = 20
+    nconmax: int = 96                     # contacts per world (pool size = nconmax * W)
+    njmax: int = 640                      # constraint rows per world
+
+
+class TorchVelstand(torch.nn.Module):
+    """velstand.onnx (obs normalizer + 61-512-256-128-14 ELU MLP) as a torch module."""
+
+    def __init__(self, path):
+        super().__init__()
+        import onnx
+        from onnx import numpy_helper
+        m = onnx.load(path)
+        W = {t.name: torch.as_tensor(numpy_helper.to_array(t).copy()) for t in m.graph.initializer}
+        ops = [n.op_type for n in m.graph.node]
+        assert ops == ["Sub", "Div", "Gemm", "Elu", "Gemm", "Elu", "Gemm", "Elu", "Gemm"], ops
+        for n in m.graph.node:
+            if n.op_type == "Gemm":
+                at = {a.name: a for a in n.attribute}
+                assert at["transB"].i == 1 and ("alpha" not in at or at["alpha"].f == 1.0)
+            if n.op_type == "Elu":
+                at = {a.name: a for a in n.attribute}
+                assert "alpha" not in at or at["alpha"].f == 1.0
+        div_name = m.graph.node[1].input[1]
+        self.register_buffer("mean", W["obs_normalizer._mean"].float().reshape(-1))
+        self.register_buffer("div", W[div_name].float().reshape(-1))
+        self.lin = torch.nn.ModuleList()
+        for k in (0, 2, 4, 6):
+            w, b = W[f"mlp.{k}.weight"].float(), W[f"mlp.{k}.bias"].float()
+            lin = torch.nn.Linear(w.shape[1], w.shape[0])
+            lin.weight.data.copy_(w)
+            lin.bias.data.copy_(b)
+            self.lin.append(lin)
+
+    @torch.no_grad()
+    def forward(self, obs):
+        x = (obs - self.mean) / self.div
+        for i, lin in enumerate(self.lin):
+            x = lin(x)
+            if i < 3:
+                x = torch.nn.functional.elu(x)
+        return x
+
+
+class TorchBam:
+    """BAM M6 actuators of every robot of every world, (W, R, J) tensors.
+
+    Mirrors physics.VecBam (itself bam.mujoco.MujocoController, vectorized):
+    one battery per robot with sag vin - gain * sum|tau_prev|, floored at vin_min."""
+
+    def __init__(self, carrier, cpu: FootballPhysics, W, device):
+        act, mdl = carrier.actuator, carrier
+        t = lambda v: torch.as_tensor(np.asarray(v, dtype=np.float64), dtype=torch.float32, device=device)
+        # Parameters are (R, J) numpy arrays on the CPU carrier (vectorize_parameters).
+        p = lambda name: t(getattr(mdl, name).value)
+        self.kt, self.R = p("kt"), p("R")
+        self.friction_base = p("friction_base")
+        self.flags = dict(directional=mdl.directional, stribeck=mdl.stribeck,
+                          load_dependent=mdl.load_dependent, quadratic=mdl.quadratic)
+        names = ["friction_stribeck", "load_friction_external", "load_friction_motor",
+                 "load_friction_external_stribeck", "load_friction_motor_stribeck",
+                 "load_friction_external_quad", "load_friction_motor_quad", "load_friction_base",
+                 "load_friction_stribeck", "dtheta_stribeck", "alpha", "friction_viscous"]
+        self.par = {n: p(n) for n in names if hasattr(mdl, n)}
+        self.kp = float(act.kp)
+        self.error_gain = float(act.error_gain)
+        self.max_pwm = float(act.max_pwm)
+        assert act.max_current is None
+        self.dt = 0.005
+        R, J = cpu.bam.act_idx.shape
+        self.vin = torch.full((W, R, 1), 7.4, device=device)
+        self.prev_torque = torch.zeros((W, R, J), device=device)
+        self.q_target = torch.zeros((W, R, J), device=device)
+
+    def torque(self, q_target, q, dq, vin_drop_gain, vin_min):
+        vin = self.vin
+        if vin_drop_gain:
+            vin = torch.clamp(vin - vin_drop_gain * self.prev_torque.abs().sum(-1, keepdim=True), min=vin_min)
+        duty = torch.clamp((q_target - q) * self.kp * self.error_gain, -self.max_pwm, self.max_pwm)
+        volts = vin * duty
+        tau = self.kt * volts / self.R - self.kt ** 2 * dq / self.R
+        self.prev_torque = tau
+        return tau
+
+    def frictions(self, motor_torque, external_torque, dtheta):
+        """Literal port of bam.model.Model.compute_frictions (numpy -> torch)."""
+        P, f = self.par, self.flags
+        if f["directional"]:
+            gearbox = torch.abs(external_torque * P["load_friction_external"] - motor_torque * P["load_friction_motor"])
+            if f["stribeck"]:
+                gearbox_s = torch.abs(external_torque * P["load_friction_external_stribeck"]
+                                      - motor_torque * P["load_friction_motor_stribeck"])
+        else:
+            gearbox = torch.abs(external_torque - motor_torque)
+        if f["stribeck"]:
+            sc = torch.exp(-(torch.abs(dtheta / P["dtheta_stribeck"]) ** P["alpha"]))
+        fl = self.friction_base + torch.zeros_like(motor_torque)
+        if f["load_dependent"]:
+            fl = fl + (gearbox if f["directional"] else P["load_friction_base"] * gearbox)
+        if f["stribeck"]:
+            fl = fl + sc * P["friction_stribeck"]
+            if f["load_dependent"]:
+                if f["directional"]:
+                    fl = fl + gearbox_s * sc
+                else:
+                    fl = fl + P["load_friction_stribeck"] * gearbox * sc
+                if f["quadratic"]:
+                    enable = (torch.sign(external_torque) != torch.sign(motor_torque)).float()
+                    d_motor = (torch.abs(external_torque) < torch.abs(motor_torque)).float()
+                    d_ext = (torch.abs(external_torque) > torch.abs(motor_torque)).float()
+                    g2m = P["load_friction_external_quad"] * torch.abs(external_torque) ** 2
+                    g2e = P["load_friction_motor_quad"] * torch.abs(motor_torque) ** 2
+                    fl = fl + sc * (d_motor * g2m + d_ext * g2e) * enable
+        return fl, P["friction_viscous"]
+
+
+class GpuFootballPhysics:
+    def __init__(self, cfg: GpuPhysicsCfg = GpuPhysicsCfg()):
+        import warp as wp
+        from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
+
+        self.cfg = cfg
+        dev = self.device = torch.device(cfg.device)
+        self.W = W = cfg.num_worlds
+        self.gen = torch.Generator(device=dev)
+        self.gen.manual_seed(cfg.seed)
+        # The CPU match builds the model (scene + BAM spec edits + armature) and all
+        # the index maps; reuse it verbatim so both simulate the same thing.
+        self.cpu = cpu = FootballPhysics(PhysicsCfg(
+            n_per_team=cfg.n_per_team, ll_policy=cfg.ll_policy, walls=cfg.walls,
+            n_players=cfg.n_players, seed=cfg.seed))
+        self.n = R = cpu.n
+        mjm = cpu.model
+        # Viscous BAM friction is a constant: write it once into the shared model.
+        fv = np.asarray(cpu.bam.bam.friction_viscous.value, dtype=np.float64)
+        mjm.dof_damping[cpu.bam.didx] = np.broadcast_to(fv, cpu.bam.didx.shape)
+        mjm.dof_frictionloss[cpu.bam.didx] = np.broadcast_to(
+            np.asarray(cpu.bam.bam.friction_base.value, dtype=np.float64), cpu.bam.didx.shape)
+        # qpos0 stacks all robots at the origin (148 overlapping contacts, which
+        # overflows the per-world contact pool when mjwarp copies the initial data).
+        # Spread them out: reset() overwrites every robot's pose anyway. FREE joints
+        # only: for hinges qpos0 is the reference angle (rotation = qpos - qpos0),
+        # so touching it would bend every joint.
+        for i, fq0 in enumerate(cpu.fq):
+            mjm.qpos0[fq0:fq0 + 3] = [0.5 * i - 1.25, 0.6, 0.125]
+            mjm.qpos0[fq0 + 3:fq0 + 7] = [1, 0, 0, 0]
+        integ = {0: "euler", 3: "implicitfast"}[int(mjm.opt.integrator)]
+        scfg = SimulationCfg(
+            nconmax=cfg.nconmax, njmax=cfg.njmax,
+            mujoco=MujocoCfg(timestep=0.005, integrator=integ, cone="pyramidal", solver="newton",
+                             iterations=cfg.iterations, ls_iterations=cfg.ls_iterations))
+        self.sim = Simulation(num_envs=W, cfg=scfg, model=mjm, device=str(dev))
+        self.sim.expand_model_fields(("dof_frictionloss",))
+        wd, wm = self.sim.wp_data, self.sim.wp_model
+        T = wp.to_torch
+        self.qpos, self.qvel, self.ctrl = T(wd.qpos), T(wd.qvel), T(wd.ctrl)
+        self.qfrc_bias, self.qfrc_constraint, self.qfrc_actuator = T(wd.qfrc_bias), T(wd.qfrc_constraint), T(wd.qfrc_actuator)
+        self.sensordata = T(wd.sensordata)
+        self.efc_type, self.efc_id, self.efc_force = T(wd.efc.type), T(wd.efc.id), T(wd.efc.force)
+        self.nefc = T(wd.nefc)
+        self.dof_frictionloss = T(wm.dof_frictionloss)
+        assert self.dof_frictionloss.shape == (W, mjm.nv) and (W == 1 or self.dof_frictionloss.stride(0) != 0)
+        self.nv = mjm.nv
+        self._ncon = T(wd.ncon) if hasattr(wd, "ncon") else None
+
+        li = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.long, device=dev)
+        self.qidx, self.didx = li(cpu.bam.qidx), li(cpu.bam.didx)          # (R, J)
+        self.act_idx = li(cpu.bam.act_idx)
+        self.pq, self.pv = li(cpu.pq), li(cpu.pv)                          # (R, 14)
+        self.mouth_q = li(cpu.mouth_q)
+        self.fq = li(cpu.fq)                                               # (R,)
+        self.gyro = li(cpu.gyro)                                           # (R, 3)
+        self.pol_cols, self.mouth_col = li(cpu.pol_cols), int(cpu.mouth_col)
+        self.ball_q, self.ball_v = int(cpu.ball_q), int(cpu.ball_v)
+        self.default_pose = torch.as_tensor(cpu.default_pose, device=dev)
+        self.mouth_target = float(cpu.mouth_target)
+        self.J = self.qidx.shape[1]
+        self.qpos0 = torch.as_tensor(mjm.qpos0, dtype=torch.float32, device=dev)
+
+        self.bam = TorchBam(cpu.bam.bam, cpu, W, dev)
+        self.ll = TorchVelstand(cfg.ll_policy).to(dev)
+        self.min_lag, self.max_lag = IP.BAM_DELAY_MIN_LAG, IP.BAM_DELAY_MAX_LAG
+        self.hist = torch.zeros((W, R, self.max_lag + 1, self.J), device=dev)
+        self.command = torch.zeros((W, R, self.J), device=dev)
+        self.last_action = torch.zeros((W, R, 14), device=dev)
+        self.twist = torch.zeros((W, R, 3), device=dev)
+        self.prev_xy = torch.zeros((W, R, 2), device=dev)
+        self.vel_est = torch.zeros((W, R, 2), device=dev)
+        self._ar_w = torch.arange(W, device=dev)
+        self._fr = torch.zeros((W, self.nv), device=dev)
+
+    # ------------------------------------------------------------------ utils
+    def rand(self, *shape):
+        return torch.rand(*shape, generator=self.gen, device=self.device)
+
+    def randn(self, *shape):
+        return torch.randn(*shape, generator=self.gen, device=self.device)
+
+    def kickoff_positions(self, k):
+        """(k, R, 3) kickoff formation + noise (team 1 mirrored through the centre)."""
+        form = torch.as_tensor(F.KICKOFF_FORMATION[: self.cfg.n_per_team], dtype=torch.float32, device=self.device)
+        base = torch.cat([form, torch.stack([-form[:, 0], -form[:, 1], form[:, 2] + math.pi], 1)], 0)
+        noise = torch.cat([self.randn(k, self.n, 2) * self.cfg.kickoff_noise, self.randn(k, self.n, 1) * 0.15], -1)
+        return base.unsqueeze(0) + noise
+
+    def _full_targets(self, pol_targets):
+        full = torch.empty(pol_targets.shape[:-1] + (self.J,), device=self.device)
+        full[..., self.pol_cols] = pol_targets
+        full[..., self.mouth_col] = self.mouth_target
+        return full
+
+    # ------------------------------------------------------------------ reset
+    def reset(self, env_ids, players=None, ball=None, ball_vel=None):
+        """Reset worlds env_ids (long tensor). players (k, R, 3) (x, y, yaw); ball (k, 2)."""
+        k = len(env_ids)
+        if k == 0:
+            return
+        dev = self.device
+        if players is None:
+            players = self.kickoff_positions(k)
+        if ball is None:
+            ball = torch.zeros((k, 2), device=dev)
+        if ball_vel is None:
+            ball_vel = torch.zeros((k, 2), device=dev)
+        self.sim.reset(env_ids)
+        q = self.qpos0.repeat(k, 1)
+        fq = self.fq
+        x, y, yaw = players[..., 0], players[..., 1], players[..., 2]
+        rows = torch.arange(k, device=dev)[:, None]
+        q[rows, fq] = x
+        q[rows, fq + 1] = y
+        q[rows, fq + 2] = 0.125
+        q[rows, fq + 3] = torch.cos(yaw / 2)
+        q[rows, fq + 4] = 0.0
+        q[rows, fq + 5] = 0.0
+        q[rows, fq + 6] = torch.sin(yaw / 2)
+        q[:, self.pq.reshape(-1)] = self.default_pose.repeat(self.n)
+        q[:, self.mouth_q] = self.mouth_target
+        b = self.ball_q
+        q[:, b:b + 2] = ball
+        q[:, b + 2] = F.BALL_R
+        q[:, b + 3:b + 7] = torch.tensor([1.0, 0, 0, 0], device=dev)
+        self.qpos[env_ids] = q
+        v = torch.zeros((k, self.nv), device=dev)
+        v[:, self.ball_v:self.ball_v + 2] = ball_vel
+        self.qvel[env_ids] = v
+        self.ctrl[env_ids] = 0.0
+        lo, hi = self.cfg.vin_range
+        self.bam.vin[env_ids] = lo + (hi - lo) * self.rand(k, self.n, 1)
+        self.bam.prev_torque[env_ids] = 0.0
+        tgt = self._full_targets(self.default_pose.expand(k, self.n, 14))
+        self.bam.q_target[env_ids] = tgt
+        self.command[env_ids] = tgt
+        self.hist[env_ids] = tgt.unsqueeze(2).expand(-1, -1, self.max_lag + 1, -1)
+        self.sim.forward()
+        self.last_action[env_ids] = 0.0
+        self.twist[env_ids] = 0.0
+        self.prev_xy[env_ids] = players[..., :2]
+        self.vel_est[env_ids] = 0.0
+
+    # ------------------------------------------------------------- physics
+    def _bam_update(self):
+        q = self.qpos[:, self.qidx]                      # (W, R, J)
+        dq = self.qvel[:, self.didx]
+        tau = self.bam.torque(self.bam.q_target, q, dq, self.cfg.vin_drop_gain, IP.BAM_VIN_MIN)
+        self.ctrl[:, self.act_idx] = tau
+        ext = -self.qfrc_bias[:, self.didx] + self.qfrc_constraint[:, self.didx]
+        n_max = self.efc_type.shape[1]
+        valid = torch.arange(n_max, device=self.device)[None] < self.nefc[:, None]
+        is_fr = valid & (self.efc_type == _FRICTION_DOF)
+        self._fr.zero_()
+        self._fr.scatter_add_(1, torch.where(is_fr, self.efc_id, 0).long(),
+                              torch.where(is_fr, self.efc_force, 0.0))
+        ext = ext - self._fr[:, self.didx]
+        fl, _ = self.bam.frictions(self.qfrc_actuator[:, self.didx], ext, dq)
+        self.dof_frictionloss[:, self.didx] = fl
+
+    def _delay_apply(self):
+        self.hist = torch.roll(self.hist, -1, dims=2)
+        self.hist[:, :, -1] = self.command
+        lag = torch.randint(self.min_lag, self.max_lag + 1, (self.W, self.n), generator=self.gen, device=self.device)
+        idx = (self.max_lag - lag)[..., None, None].expand(-1, -1, 1, self.J)
+        self.bam.q_target = torch.gather(self.hist, 2, idx).squeeze(2)
+
+    def _ll_obs(self):
+        quat = self.qpos[:, self.fq[:, None] + torch.arange(3, 7, device=self.device)]   # (W, R, 4)
+        w, xyz = quat[..., :1], quat[..., 1:]
+        g = torch.tensor([0.0, 0.0, -1.0], device=self.device).expand_as(xyz)
+        t = 2 * torch.cross(xyz, g, dim=-1)
+        pg = g - w * t + torch.cross(xyz, t, dim=-1)
+        cmd = torch.zeros(self.W, self.n, 13, device=self.device)
+        cmd[..., :3] = self.twist
+        return torch.cat([self.sensordata[:, self.gyro], pg, self.qpos[:, self.pq] - self.default_pose,
+                          self.qvel[:, self.pv], self.last_action, cmd], -1)
+
+    def ll_step(self):
+        a = self.ll(self._ll_obs())
+        self.last_action = a
+        tgt = self._full_targets(self.default_pose + a)
+        if self.cfg.command_delay:
+            self.command = tgt
+        else:
+            self.bam.q_target = tgt
+        for _ in range(4):
+            if self.cfg.command_delay:
+                self._delay_apply()
+            self._bam_update()
+            self.sim.step()
+
+    def ball_xy(self):
+        return self.qpos[:, self.ball_q:self.ball_q + 2]
+
+    def hl_step(self, twists, n_ll=F.LL_PER_HL, callback=None):
+        """twists (W, R, 3). Returns goal (W,) int: +1 team 0 scored, -1 team 1, 0 none.
+        The first goal of the period counts (the CPU version stops the period there;
+        here the world keeps simulating until the caller resets it)."""
+        self.twist = twists.float()
+        goal = torch.zeros(self.W, dtype=torch.long, device=self.device)
+        for _ in range(n_ll):
+            self.ll_step()
+            if callback is not None:
+                callback(self)
+            b = self.ball_xy()
+            g = goal_scored_t(b[:, 0], b[:, 1])
+            goal = torch.where(goal == 0, g, goal)
+        xy = self.qpos[:, self.fq[:, None] + torch.arange(2, device=self.device)]
+        self.vel_est = (xy - self.prev_xy) / (0.02 * n_ll)
+        self.prev_xy = xy.clone()
+        return goal
+
+    # ------------------------------------------------------------------ state
+    def state(self):
+        quat = self.qpos[:, self.fq[:, None] + torch.arange(3, 7, device=self.device)]
+        w, x, y, z = quat.unbind(-1)
+        yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        up = 1 - 2 * (x * x + y * y)
+        pos = self.qpos[:, self.fq[:, None] + torch.arange(2, device=self.device)]
+        return dict(pos=pos.clone(), yaw=yaw, vel=self.vel_est.clone(), fallen=up < FALL_UP_Z,
+                    ball_pos=self.ball_xy().clone(),
+                    ball_vel=self.qvel[:, self.ball_v:self.ball_v + 2].clone())
+
+    def trunk_z(self):
+        return self.qpos[:, self.fq + 2]
+
+
+def goal_scored_t(bx, by):
+    inside = torch.abs(by) < F.GOAL_W / 2
+    pos = inside & (bx > F.FIELD_L / 2 + F.BALL_R)
+    neg = inside & (bx < -F.FIELD_L / 2 - F.BALL_R)
+    return pos.long() - neg.long()

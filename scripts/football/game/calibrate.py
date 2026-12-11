@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Characterize the low-level walker (velstand.onnx under BAM, CPU MuJoCo) for the
+football abstraction: command -> body-frame velocity response, and ball pushes.
+
+  uv run scripts/football/game/calibrate.py twist --out football/calib/twist.npz
+  uv run scripts/football/game/calibrate.py ball  --out football/calib/ball.npz
+
+Each robot holds one constant twist for T seconds on an open floor; trajectories
+are logged at 10 Hz. The football action set (field.ACTIONS) was chosen from these logs.
+"""
+
+import argparse
+import math
+import multiprocessing as mp
+import os
+
+import numpy as np
+
+N_PER_SIM = 8
+
+
+def _twist_job(args):
+    cmds, seed, T = args
+    from mjlab_microduck.football.physics import FootballPhysics, PhysicsCfg
+    P = FootballPhysics(PhysicsCfg(n_players=len(cmds), walls=False, seed=seed))
+    starts = np.array([(0.0, 1.0 * (i - len(cmds) / 2), 0.0) for i in range(len(cmds))])
+    P.reset(players=starts, ball=(0.0, 50.0))
+    log_pos, log_yaw, log_fall = [], [], []
+    for k in range(int(T / 0.1)):
+        P.hl_step(np.asarray(cmds))
+        s = P.state()
+        log_pos.append(s["pos"]); log_yaw.append(s["yaw"]); log_fall.append(s["fallen"])
+    return np.array(cmds), np.stack(log_pos, 1), np.stack(log_yaw, 1), np.stack(log_fall, 1)
+
+
+def twist_grid():
+    cmds = []
+    for vx in (-0.4, -0.3, -0.25, -0.2, -0.1, 0.0, 0.1, 0.2, 0.25, 0.3, 0.35, 0.4):
+        cmds.append((vx, 0.0, 0.0))
+    for vy in (-0.3, -0.2, -0.1, 0.1, 0.2, 0.3):
+        cmds.append((0.0, vy, 0.0))
+    for wz in (-1.0, -0.75, -0.5, -0.25, 0.25, 0.5, 0.75, 1.0):
+        cmds.append((0.0, 0.0, wz))
+    for vx in (0.2, 0.3, 0.4):
+        for wz in (-0.8, -0.4, 0.4, 0.8):
+            cmds.append((vx, 0.0, wz))
+        for vy in (-0.2, 0.2):
+            cmds.append((vx, vy, 0.0))
+    for vy in (-0.2, 0.2):
+        for wz in (-0.5, 0.5):
+            cmds.append((0.0, vy, wz))
+    for vx in (-0.3, -0.2):
+        for wz in (-0.5, 0.5):
+            cmds.append((vx, 0.0, wz))
+    return cmds
+
+
+def run_twist(out, T=6.0, seeds=(0, 1), procs=20):
+    cmds = twist_grid()
+    jobs = []
+    for seed in seeds:
+        for i in range(0, len(cmds), N_PER_SIM):
+            jobs.append((cmds[i:i + N_PER_SIM], seed * 1000 + i, T))
+    with mp.Pool(procs) as pool:
+        res = pool.map(_twist_job, jobs)
+    C = np.concatenate([r[0] for r in res])
+    POS = np.concatenate([r[1] for r in res])
+    YAW = np.concatenate([r[2] for r in res])
+    FALL = np.concatenate([r[3] for r in res])
+    np.savez(out, cmd=C, pos=POS, yaw=YAW, fallen=FALL, dt=0.1)
+    # Steady-state summary (t in [2, T]): body-frame velocity from yaw-unwrapped motion.
+    t0 = int(2.0 / 0.1)
+    print(f"{'cmd vx vy wz':>22} | {'meas vx vy wz':>22} | falls")
+    rows = {}
+    for c, p, y, f in zip(C, POS, YAW, FALL):
+        yu = np.unwrap(y)
+        dp = np.diff(p[t0:], axis=0) / 0.1
+        yy = yu[t0:-1]
+        vb = np.stack([np.cos(yy) * dp[:, 0] + np.sin(yy) * dp[:, 1],
+                       -np.sin(yy) * dp[:, 0] + np.cos(yy) * dp[:, 1]], 1).mean(0)
+        wz = (yu[-1] - yu[t0]) / (0.1 * (len(yu) - 1 - t0))
+        rows.setdefault(tuple(np.round(c, 3)), []).append((vb[0], vb[1], wz, f.any()))
+    for c, v in rows.items():
+        v = np.array(v, dtype=float)
+        m = v[:, :3].mean(0)
+        print(f"{c[0]:7.2f}{c[1]:7.2f}{c[2]:7.2f}  | {m[0]:7.3f}{m[1]:7.3f}{m[2]:7.3f}  | {int(v[:, 3].sum())}")
+
+
+def _ball_job(args):
+    (speed_cmd, lat_off, wz), seed, T = args
+    from mjlab_microduck.football.physics import FootballPhysics, PhysicsCfg
+    P = FootballPhysics(PhysicsCfg(n_players=1, walls=False, seed=seed))
+    # Robot at origin facing +x, ball 0.35 m ahead with a lateral offset.
+    P.reset(players=np.array([(0.0, 0.0, 0.0)]), ball=(0.35, lat_off))
+    rp, bp, bv, ry = [], [], [], []
+    for k in range(int(T / 0.1)):
+        P.hl_step(np.array([(speed_cmd, 0.0, wz)]))
+        s = P.state()
+        rp.append(s["pos"][0]); ry.append(s["yaw"][0]); bp.append(s["ball_pos"]); bv.append(s["ball_vel"])
+    return (speed_cmd, lat_off, wz), np.array(rp), np.array(ry), np.array(bp), np.array(bv)
+
+
+def run_ball(out, T=6.0, procs=20):
+    jobs = []
+    seed = 0
+    for sp in (0.25, 0.3, 0.4):
+        for off in (-0.08, -0.05, -0.02, 0.0, 0.02, 0.05, 0.08):
+            for rep in range(2):
+                jobs.append(((sp, off, 0.0), seed, T)); seed += 1
+    with mp.Pool(procs) as pool:
+        res = pool.map(_ball_job, jobs)
+    np.savez(out, cmd=np.array([r[0] for r in res]), robot=np.array([r[1] for r in res]),
+             robot_yaw=np.array([r[2] for r in res]), ball=np.array([r[3] for r in res]),
+             ball_vel=np.array([r[4] for r in res]), dt=0.1)
+    for (c, rp, ry, bp, bv) in res:
+        spd = np.linalg.norm(bv, axis=1)
+        moved = np.linalg.norm(bp[-1] - np.array([0.35, c[1]]))
+        ang = math.degrees(math.atan2(bp[-1, 1] - c[1], bp[-1, 0] - 0.35))
+        print(f"cmd {c[0]:.2f} off {c[1]:+.2f}: ball moved {moved:.2f} m dir {ang:+5.0f} deg, "
+              f"peak ball speed {spd.max():.2f}, robot x {rp[-1, 0]:.2f} y {rp[-1, 1]:+.2f}")
+
+
+def run_roll(out):
+    """Ball rolling deceleration on the floor (no robots near)."""
+    from mjlab_microduck.football.physics import FootballPhysics, PhysicsCfg
+    P = FootballPhysics(PhysicsCfg(n_players=1, walls=False, seed=0))
+    rows = []
+    for v0 in (0.3, 0.6, 1.0):
+        P.reset(players=np.array([(0.0, 5.0, 0.0)]), ball=(0.0, 0.0), ball_vel=(v0, 0.0))
+        # spin consistent with rolling
+        P.data.qvel[P.ball_v + 4] = v0 / 0.035
+        vs = []
+        for k in range(40):
+            P.hl_step(np.zeros((1, 3)))
+            vs.append(np.linalg.norm(P.state()["ball_vel"]))
+        rows.append(vs)
+        print(v0, np.round(vs[::5], 3))
+    np.savez(out, v=np.array(rows))
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("what", choices=("twist", "ball", "roll"))
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--procs", type=int, default=20)
+    a = ap.parse_args()
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+    if a.what == "twist":
+        run_twist(a.out, procs=a.procs)
+    elif a.what == "ball":
+        run_ball(a.out, procs=a.procs)
+    else:
+        run_roll(a.out)
