@@ -42,8 +42,11 @@ AIM_ROWS = [(0.0, 0.0, 0.0), (0.025, 0.0, 0.0), (-0.025, 0.0, 0.0), (0.0, 0.02, 
 DRIB_ROWS = [0, 45, -45, 90, -90, 135, -135, 180]
 
 
+DEVICE = os.environ.get("SKILL_CHECK_DEVICE", "cuda:0")   # "cpu": warp on the CPU (deterministic, ~1 robot/world is fast)
+
+
 def make(W, seed, walker, cfg):
-    ph = GpuFootballPhysics(GpuPhysicsCfg(num_worlds=W, seed=seed, walker=walker, n_players=1, walls=False,
+    ph = GpuFootballPhysics(GpuPhysicsCfg(num_worlds=W, seed=seed, walker=walker, n_players=1, walls=False, device=DEVICE,
                                           pitch=F.Pitch(length=40.0, width=40.0, goal_w=0.6)))
     lay = O.OptionLayer(ph, cfg, walker_names=(walker,), seed=seed)
     ph.option_layer = lay
