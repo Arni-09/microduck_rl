@@ -122,6 +122,7 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
     falls = torch.zeros(W, 2, device=dev)
     poss = torch.zeros(W, 2, device=dev)
     kick_goals = torch.zeros(W, 2, device=dev)
+    nan_w = torch.zeros(W, dtype=torch.bool, device=dev)     # worlds whose physics blew up (frozen from then on)
     ball_x = torch.zeros(W, device=dev)
     steps = int(round(duration / F.HL_DT))
     for _ in range(steps):
@@ -147,6 +148,8 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
         ball_x += st["ball_pos"][:, 0]
         obs, _, _, done, info = env.step(torch.cat([t0, t1], 1))
         falls += info["falls_team"].float()
+        if "nan_worlds" in info:
+            nan_w |= info["nan_worlds"]
         if layer is not None:          # a goal within 3 s of the scoring team's last launched kick
             g = info["goal"]
             scorer = torch.where(g > 0, 0, 1)
@@ -162,10 +165,10 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
     blue_f, red_f = side(falls, 0), side(falls, 1)
     blue_p, red_p = side(poss, 0) / steps, side(poss, 1) / steps
     blue_r, red_r = side(rec, 0), side(rec, 1)
-    bx = torch.where(swap, -ball_x, ball_x) / steps          # >0: ball in red's half on average
+    bx = torch.nan_to_num(torch.where(swap, -ball_x, ball_x) / steps)          # >0: ball in red's half on average
     diff = (blue_g - red_g).cpu().numpy()
     tot_p = float((blue_p + red_p).sum())
-    s = dict(matches=W, duration=duration, n_per_team=NPT,
+    s = dict(matches=W, duration=duration, n_per_team=NPT, nan_worlds=int(nan_w.sum()),
              blue_win=float((blue_g > red_g).float().mean()), draw=float((blue_g == red_g).float().mean()),
              blue_loss=float((blue_g < red_g).float().mean()),
              blue_goals_per_match=float(blue_g.mean()), red_goals_per_match=float(red_g.mean()),
@@ -190,6 +193,7 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
                 kick_goals=float(g["kick_goals"].mean()),
                 kick_dir_err_mean=mean,
                 kick_dir_err_std=max(float(g["kick_dir_err_sq"].sum()) / max(n_l, 1) - mean ** 2, 0.0) ** 0.5,
+                kick_dir_within_10_share=float(g["kick_dir_within_10"].sum()) / max(n_l, 1),
                 kick_ball_speed=float(g["kick_speed_sum"].sum()) / max(n_l, 1),
                 lineup_s_mean=float(g["lineup_s_sum"].sum()) / max(float(g["kicks"].sum()), 1),
                 lineup_timeouts=float(g["lineup_timeouts"].mean()), ball_gone=float(g["ball_gone"].mean()),
@@ -212,7 +216,8 @@ def fmt(tag, s):
             f"+- {s['goal_diff_sem']:.2f} | ball_x {s['mean_ball_x_blue_attack']:+.2f} | falls "
             f"{s['blue_falls_per_match']:.2f}-{s['red_falls_per_match']:.2f} | poss "
             f"{s.get('blue_possession_share', float('nan')):.2f} | getup s "
-            f"{s.get('blue_getup_s_per_match', 0):.1f}-{s.get('red_getup_s_per_match', 0):.1f} | n={s['matches']}")
+            f"{s.get('blue_getup_s_per_match', 0):.1f}-{s.get('red_getup_s_per_match', 0):.1f} | n={s['matches']}"
+            + (f" | NaN worlds {s['nan_worlds']}" if s.get("nan_worlds") else ""))
 
 
 def fmt_skills(s):
@@ -225,6 +230,7 @@ def fmt_skills(s):
         out.append(f"  {nm} skills ({k['walker']}): kicks {k['kicks']:.2f}/match (requests {k['kick_requests']:.2f}, "
                    f"launched {k['kicks_launched']:.2f}, on goal {k['shots_on_goal']:.2f}, kick goals "
                    f"{k['kick_goals']:.2f}; dir err {k['kick_dir_err_mean']:+.1f}±{k['kick_dir_err_std']:.1f} deg, "
+                   f"{k['kick_dir_within_10_share']:.0%} within 10 deg, "
                    f"{k['kick_ball_speed']:.2f} m/s; line-up {k['lineup_s_mean']:.1f} s, timeouts "
                    f"{k['lineup_timeouts']:.2f}, ball gone {k['ball_gone']:.2f}, interrupted {k['interrupted']:.2f}, "
                    f"fell {k['fell_in_kick']:.2f}) | dribbles {k['dribble_starts']:.1f}/match (lost "

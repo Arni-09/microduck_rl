@@ -55,7 +55,7 @@ TWIST, HEAD = slice(48, 51), slice(51, 55)
 
 # counters kept per robot (W, R); summed per team by stats()
 STAT_KEYS = ("kick_requests", "kicks", "kicks_launched", "kicks_on_target", "kick_dir_err_sum",
-             "kick_dir_err_sq", "kick_speed_sum", "lineup_s_sum", "lineup_timeouts", "ball_gone",
+             "kick_dir_err_sq", "kick_dir_within_10", "kick_speed_sum", "lineup_s_sum", "lineup_timeouts", "ball_gone",
              "fell_in_kick", "gate_refused", "interrupted", "dribble_starts", "dribble_steps", "dribble_lost",
              "fell_in_dribble")
 
@@ -317,6 +317,7 @@ class OptionLayer:
         S["kicks_on_target"] += on.float()
         S["kick_dir_err_sum"] += torch.where(launch, derr, 0.0)
         S["kick_dir_err_sq"] += torch.where(launch, derr ** 2, 0.0)
+        S["kick_dir_within_10"] += (launch & (derr.abs() < 10.0)).float()
         S["kick_speed_sum"] += torch.where(launch, self.peak_speed, 0.0)
         self.launched |= launch
         if self.R % 2 == 0:                        # a game (not the single-robot skill check)
