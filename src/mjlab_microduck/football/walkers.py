@@ -60,20 +60,51 @@ class WalkerSpec:
     getup: str | None = None        # optional get-up policy (61D -> 14)
     getup_on_deg: float = 25.0      # trunk tilt that hands the robot to the get-up policy
     getup_off_deg: float = 10.0     # ... and back to the walker
+    # Unstick (opt-in, None = off = the original game): a get-up bout that lasts longer than
+    # getup_max_s while the robot is NOT fallen (tilt < 60 deg) is a robot leaning on a board,
+    # which pollen-stand (never saw a wall) can't fix. Hand it back to the walker for unstick_s,
+    # during which the get-up only takes over again for a real fall; the walker meanwhile steps
+    # away from the nearest board at backoff_speed (0 = it keeps the HL's command).
+    getup_max_s: float | None = None
+    unstick_s: float = 1.5
+    backoff_speed: float = 0.3
+    # Board guard (opt-in, None = off): within board_guard_m of a board (trunk centre), the part of
+    # the walk command that points INTO that board is removed (the walker may still walk along it or
+    # away). Board-stuck robots (11-12 Dec diagnosis) walked face-first into the 20 cm board and
+    # hooked the head over it; leaning back 33 deg, neither pollen-stand nor the walker recovers.
+    board_guard_m: float | None = None
 
 
+_AVGVX = "ckpts/walkspeed-avgvx-from-walk38250-s1/model_299.pt"
+_POLLEN_STAND = "ckpts/pollen-stand/model_9750.pt"
 WALKERS = {
     "velstand": WalkerSpec("velstand", "football/policies/velstand.onnx"),
-    "avgvx": WalkerSpec("avgvx", "ckpts/walkspeed-avgvx-from-walk38250-s1/model_299.pt",
-                        getup="ckpts/pollen-stand/model_9750.pt"),
-    "avgvx-nogetup": WalkerSpec("avgvx-nogetup", "ckpts/walkspeed-avgvx-from-walk38250-s1/model_299.pt"),
+    "avgvx": WalkerSpec("avgvx", _AVGVX, getup=_POLLEN_STAND),
+    "avgvx-nogetup": WalkerSpec("avgvx-nogetup", _AVGVX),
+    "avgvx-unstick": WalkerSpec("avgvx-unstick", _AVGVX, getup=_POLLEN_STAND, getup_max_s=2.0),
+    "avgvx-unstick-nobackoff": WalkerSpec("avgvx-unstick-nobackoff", _AVGVX, getup=_POLLEN_STAND,
+                                          getup_max_s=2.0, backoff_speed=0.0),
+    # Board guard: sweep 0.07 / 0.10 / 0.15 m (getup_check.py, scripted vs scripted, seed 11): 0.10 keeps
+    # goals (1.18 vs 0.98 without) and falls (0.50 vs 0.54) and cuts robots leaning at 120 s 21% -> 2.7%;
+    # 0.15 blocks reaching balls at the boards (goals 0.75).
+    "avgvx-guard": WalkerSpec("avgvx-guard", _AVGVX, getup=_POLLEN_STAND, board_guard_m=0.10),
 }
 
 
 def resolve_walker(spec) -> WalkerSpec:
-    """A WalkerSpec, a registered name (WALKERS) or a policy file path."""
+    """A WalkerSpec, a registered name (WALKERS) or a policy file path; `name@key=value,...` overrides
+    WalkerSpec fields of a registered name (e.g. `avgvx-guard@board_guard_m=0.1`)."""
     if isinstance(spec, WalkerSpec):
         return spec
+    if "@" in spec:
+        import dataclasses
+        name, over = spec.split("@", 1)
+        base = WALKERS[name]
+        kw = {}
+        for kv in over.split(","):
+            k, v = kv.split("=")
+            kw[k] = None if v.lower() == "none" else float(v)
+        return dataclasses.replace(base, name=spec, **kw)
     if spec in WALKERS:
         return WALKERS[spec]
     return WalkerSpec(os.path.basename(spec), spec)

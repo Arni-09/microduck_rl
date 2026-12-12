@@ -210,6 +210,14 @@ class GpuFootballPhysics:
         self._cos_off = math.cos(math.radians(self.walker.getup_off_deg))
         self.recovering = torch.zeros((W, R), dtype=torch.bool, device=dev)
         self.recover_steps = torch.zeros((W, R), device=dev)    # 50 Hz steps run by the get-up policy
+        # Unstick state (WalkerSpec.getup_max_s; unused when it is None): consecutive get-up
+        # steps, remaining walker-only steps after a timed-out bout, number of unsticks.
+        self.getup_run = torch.zeros((W, R), dtype=torch.long, device=dev)
+        self.unstick_left = torch.zeros((W, R), dtype=torch.long, device=dev)
+        self.unsticks = torch.zeros((W, R), device=dev)
+        # Optional per-robot controller (football/options.py: skills as options). None = every
+        # robot runs the walker (+ get-up) on the HL twist, exactly the original game.
+        self.option_layer = None
         self.min_lag, self.max_lag = IP.BAM_DELAY_MIN_LAG, IP.BAM_DELAY_MAX_LAG
         self.hist = torch.zeros((W, R, self.max_lag + 1, self.J), device=dev)
         self.command = torch.zeros((W, R, self.J), device=dev)
@@ -287,9 +295,13 @@ class GpuFootballPhysics:
         self.sim.forward()
         self.last_action[env_ids] = 0.0
         self.recovering[env_ids] = False
+        self.getup_run[env_ids] = 0
+        self.unstick_left[env_ids] = 0
         self.twist[env_ids] = 0.0
         self.prev_xy[env_ids] = players[..., :2]
         self.vel_est[env_ids] = 0.0
+        if self.option_layer is not None:
+            self.option_layer.reset(env_ids)
 
     # ------------------------------------------------------------- physics
     def _bam_update(self):
@@ -326,17 +338,87 @@ class GpuFootballPhysics:
         return torch.cat([self.sensordata[:, self.gyro], pg, self.qpos[:, self.pq] - self.default_pose,
                           self.qvel[:, self.pv], self.last_action, cmd], -1)
 
+    def board_guard(self, twist, guard_m):
+        """(W, R, 3) body-frame twist with the component INTO a board removed for robots within
+        guard_m (trunk centre) of that board (WalkerSpec.board_guard_m)."""
+        pos = self.qpos[:, self.fq[:, None] + torch.arange(2, device=self.device)]
+        quat = self.qpos[:, self.fq[:, None] + torch.arange(3, 7, device=self.device)]
+        w, x, y, z = quat.unbind(-1)
+        yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        c, s = torch.cos(yaw), torch.sin(yaw)
+        vx, vy = twist[..., 0], twist[..., 1]
+        wx, wy = c * vx - s * vy, s * vx + c * vy
+        p = self.cfg.pitch
+        sx, sy = torch.sign(pos[..., 0]), torch.sign(pos[..., 1])       # the near board is at +-L2 / +-W2
+        mouth = pos[..., 1].abs() < p.goal_w / 2                          # the end board has the goal mouth
+        wx = torch.where((p.L2 - pos[..., 0].abs() < guard_m) & ~mouth & (wx * sx > 0), 0.0, wx)
+        wy = torch.where((p.W2 - pos[..., 1].abs() < guard_m) & (wy * sy > 0), 0.0, wy)
+        out = twist.clone()
+        out[..., 0], out[..., 1] = c * wx + s * wy, -s * wx + c * wy
+        return out
+
+    def board_backoff_twist(self, speed):
+        """(W, R, 3) body-frame twist that walks each robot straight away from its nearest board."""
+        pos = self.qpos[:, self.fq[:, None] + torch.arange(2, device=self.device)]
+        quat = self.qpos[:, self.fq[:, None] + torch.arange(3, 7, device=self.device)]
+        w, x, y, z = quat.unbind(-1)
+        yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        p = self.cfg.pitch
+        gx, gy = p.L2 - pos[..., 0].abs(), p.W2 - pos[..., 1].abs()
+        zero = torch.zeros_like(gx)
+        nx = torch.where(gx < gy, -torch.sign(pos[..., 0]), zero)      # inward normal of the nearest board
+        ny = torch.where(gx < gy, zero, -torch.sign(pos[..., 1]))
+        c, s = torch.cos(yaw), torch.sin(yaw)
+        tw = torch.zeros(pos.shape[:-1] + (3,), device=self.device)
+        tw[..., 0] = speed * (c * nx + s * ny)
+        tw[..., 1] = (speed * (-s * nx + c * ny)).clamp(-0.15, 0.15)   # the walkers side-step weakly
+        return tw
+
+    def _unstick_update(self, obs, up, a, walker, spec, sel=None):
+        """Get-up hysteresis with WalkerSpec.getup_max_s (see there). Updates self.recovering for the
+        robots in `sel` (W, R) bool (None = all) and returns `a` with the back-off walker actions."""
+        if sel is None:
+            sel = torch.ones_like(self.recovering)
+        cos_on, cos_off = math.cos(math.radians(spec.getup_on_deg)), math.cos(math.radians(spec.getup_off_deg))
+        fallen = up < FALL_UP_Z
+        cooling = self.unstick_left > 0
+        rec = torch.where(self.recovering, up < cos_off, up < cos_on) & (~cooling | fallen)
+        run = torch.where(rec, self.getup_run + 1, 0)
+        timeout = rec & (run > int(round(spec.getup_max_s / 0.02))) & ~fallen
+        rec = rec & ~timeout
+        left = torch.where(timeout, int(round(spec.unstick_s / 0.02)), (self.unstick_left - 1).clamp(min=0))
+        self.unsticks += (timeout & sel).float()
+        self.unstick_left = torch.where(sel, left, self.unstick_left)
+        self.getup_run = torch.where(sel, torch.where(rec, run, 0), self.getup_run)
+        self.recovering = torch.where(sel, rec, self.recovering)
+        if spec.backoff_speed > 0:
+            bo = sel & (self.unstick_left > 0) & ~self.recovering
+            if bo.any():
+                ob = obs.clone()
+                ob[..., 48:51] = self.board_backoff_twist(spec.backoff_speed)
+                a = torch.where(bo[..., None], walker(ob), a)
+        return a
+
     def ll_step(self):
         obs = self._ll_obs()
-        a = self.ll(obs)
-        if self.getup is not None:
-            up = -obs[..., 5]                                    # cos(tilt) = -projected gravity z
-            self.recovering = torch.where(self.recovering, up < self._cos_off, up < self._cos_on)
-            if self.recovering.any():
-                og = obs.clone()
-                og[..., walkers.CMD_SLICE] = 0.0
-                a = torch.where(self.recovering[..., None], self.getup(og), a)
-                self.recover_steps += self.recovering.float()
+        if self.option_layer is not None:
+            a = self.option_layer.act(self, obs)
+        else:
+            if self.walker.board_guard_m is not None:
+                obs = obs.clone()
+                obs[..., 48:51] = self.board_guard(obs[..., 48:51], self.walker.board_guard_m)
+            a = self.ll(obs)
+            if self.getup is not None:
+                up = -obs[..., 5]                                    # cos(tilt) = -projected gravity z
+                if self.walker.getup_max_s is None:
+                    self.recovering = torch.where(self.recovering, up < self._cos_off, up < self._cos_on)
+                else:
+                    a = self._unstick_update(obs, up, a, self.ll, self.walker)
+                if self.recovering.any():
+                    og = obs.clone()
+                    og[..., walkers.CMD_SLICE] = 0.0
+                    a = torch.where(self.recovering[..., None], self.getup(og), a)
+                    self.recover_steps += self.recovering.float()
         self.last_action = a
         tgt = self._full_targets(self.default_pose + a)
         if self.cfg.command_delay:
