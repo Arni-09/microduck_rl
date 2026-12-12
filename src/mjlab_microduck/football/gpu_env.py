@@ -385,5 +385,16 @@ class GpuFootballEnv:
             self._refresh_potentials(g)
         done = self.t >= self.max_steps
         obs, cobs = self.observe()
+        # NaN guard: a world whose physics blew up (non-finite state) ends its episode here with zero
+        # reward and zeroed observations; the caller's reset_worlds rewrites its whole state. Same
+        # practice as the mjlab envs' nan_state termination. Counted in info["nan_worlds"].
+        bad = ~(torch.isfinite(obs).flatten(1).all(1) & torch.isfinite(cobs).flatten(1).all(1)
+                & torch.isfinite(r).all(1))
+        if bad.any():
+            r = torch.where(bad[:, None], 0.0, r)
+            obs = torch.where(bad[:, None, None], 0.0, obs)
+            cobs = torch.where(bad[:, None, None], 0.0, cobs)
+            done = done | bad
+        info["nan_worlds"] = bad
         info["score"] = self.score.clone()
         return obs, cobs, r, done, info

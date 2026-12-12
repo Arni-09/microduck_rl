@@ -210,6 +210,7 @@ def main():
             refill_slots()
         t0 = time.time()
         net.eval()
+        nan_it = 0
         with torch.no_grad():
             for t in range(T):
                 dist = torch.distributions.Categorical(logits=net.actor(obs))
@@ -233,6 +234,8 @@ def main():
                 obs, cobs, r, done, info = env.step(act)
                 B_rew[t] = r
                 ep_falls += info["falls_team"].sum(1).float()
+                nan_it += int(info["nan_worlds"].sum())
+                full_ep = full_ep & ~info["nan_worlds"]   # a blown-up episode is not a played match
                 B_done[t] = done.float()
                 if done.any():
                     B_fval[t] = torch.where(done[:, None], net.value(cobs), 0.0)
@@ -341,7 +344,7 @@ def main():
               f"rew {mrew:+.4f} ent {stats['ent']:.2f} vl {stats['vloss']:.3f} kl {stats['kl']:.4f} "
               f"akl {stats['anchor_kl']:.3f} lr {lr:.1e} | eps {len(ep_stats)} self goals/ep {self_goals:.2f} | "
               f"vs past {pgf:.2f}-{pga:.2f} (n={pn}) | vs scripted {sgf:.2f}-{sga:.2f} (n={sn}) | "
-              f"falls/ep {falls:.2f} | {el / 60:.0f} min", flush=True)
+              f"falls/ep {falls:.2f} | nan-reset worlds {nan_it} | {el / 60:.0f} min", flush=True)
         if (it + 1 - start_it) % a.snapshot_every == 0:
             pool.append({k: v.detach().cpu().clone() for k, v in net.state_dict().items()})
         if (it + 1) % a.save_every == 0 or it == start_it + a.iters - 1:
