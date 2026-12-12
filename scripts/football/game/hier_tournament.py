@@ -41,6 +41,9 @@ ROWS = [
     # team sizes
     ("L", "hier", "scripted", 256, dict(walker=G, n_per_team=1)),
     ("M", "hier", "scripted", 256, dict(walker=G, n_per_team=2)),
+    # added after F/G (kick-only ~0, dribble-only +1.7 > full hier +1.0): which scripted hierarchy is the BC teacher
+    ("N", "hier-dribble", M1250, 256, dict(walker=G)),
+    ("O", "hier:shoot_range=0.8", "scripted", 128, dict(walker=G)),
 ]
 SEEDS = (7000, 8000)
 
