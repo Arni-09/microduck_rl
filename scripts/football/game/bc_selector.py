@@ -111,7 +111,7 @@ def collect(a, gk, clone, seed, dev, opp_net):
     return torch.cat(X), torch.cat(Y), info
 
 
-def train_bc(net, X, Y, epochs, lr=1e-3, batch=8192, seed=0):
+def train_bc(net, X, Y, epochs, lr=1e-3, batch=8192, seed=0, label_smoothing=0.0):
     opt = torch.optim.Adam(net.actor.parameters(), lr=lr)
     gen = torch.Generator(device=X.device)
     gen.manual_seed(seed)
@@ -123,7 +123,7 @@ def train_bc(net, X, Y, epochs, lr=1e-3, batch=8192, seed=0):
         tot = 0.0
         for s in range(0, len(perm), batch):
             idx = perm[s:s + batch]
-            loss = torch.nn.functional.cross_entropy(net.actor(X[idx]), Y[idx])
+            loss = torch.nn.functional.cross_entropy(net.actor(X[idx]), Y[idx], label_smoothing=label_smoothing)
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -133,7 +133,10 @@ def train_bc(net, X, Y, epochs, lr=1e-3, batch=8192, seed=0):
     with torch.no_grad():
         pred = torch.cat([net.actor(X[val[s:s + 65536]]).argmax(-1) for s in range(0, len(val), 65536)])
     yv = Y[val]
-    rep = dict(val_acc=float((pred == yv).float().mean()))
+    with torch.no_grad():
+        pr = torch.cat([torch.softmax(net.actor(X[val[s:s + 65536]]), -1) for s in range(0, len(val), 65536)])
+    rep = dict(val_acc=float((pred == yv).float().mean()), mean_prob={
+        g: float(pr[:, sl].sum(-1).mean()) for g, sl in S.ACTION_GROUPS.items()})
     for gname, sl in S.ACTION_GROUPS.items():
         inl = (yv >= sl.start) & (yv < sl.stop)
         inp = (pred >= sl.start) & (pred < sl.stop)
@@ -152,6 +155,9 @@ def main():
     ap.add_argument("--dagger", type=int, default=2)
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--p-hier-dribble", type=float, default=0.9)
+    ap.add_argument("--label-smoothing", type=float, default=0.03,
+                    help="keeps a probability floor (~eps/15) on options the teacher never uses (PASS, 3 twists): "
+                         "without it PPO sampled PASS 0 times in 540k decisions (14 Dec)")
     ap.add_argument("--opp-net", default="football/runs/gpu-selfplay-from-v4-it950/model_1250.pt",
                     help="walk-only learned HL opponent ('' = none)")
     ap.add_argument("--seed", type=int, default=0)
@@ -175,7 +181,7 @@ def main():
     X, Y, info = collect(a, gk, None, a.seed * 1000 + 1, dev, opp_net)
     print(f"round 0 (teacher drives): {len(X)} samples ({time.time() - t0:.0f} s) | label histogram "
           f"{torch.bincount(Y, minlength=S.N_OPTIONS).tolist()} | {info}", flush=True)
-    rep = train_bc(net, X, Y, a.epochs, seed=a.seed)
+    rep = train_bc(net, X, Y, a.epochs, seed=a.seed, label_smoothing=a.label_smoothing)
     print(f"  {rep}", flush=True)
     log["rounds"].append(dict(round=0, collect=info, bc=rep, total=len(X), t=time.time() - t0))
     for r in range(a.dagger):
@@ -183,7 +189,7 @@ def main():
         X, Y = torch.cat([X, Xd]), torch.cat([Y, Yd])
         print(f"dagger round {r + 1}: +{len(Xd)} samples, total {len(X)} ({time.time() - t0:.0f} s) | {info}",
               flush=True)
-        rep = train_bc(net, X, Y, a.epochs, seed=a.seed + r + 1)
+        rep = train_bc(net, X, Y, a.epochs, seed=a.seed + r + 1, label_smoothing=a.label_smoothing)
         print(f"  {rep}", flush=True)
         log["rounds"].append(dict(round=r + 1, collect=info, bc=rep, total=len(X), t=time.time() - t0))
     a.walker = gk["walker"]

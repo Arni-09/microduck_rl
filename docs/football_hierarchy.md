@@ -123,6 +123,26 @@ Findings:
 Caveats: one walker; exact perception; kick B is ~2x more sensitive to a sideways ball offset in the game
 than in its exam (ball and gear models ruled out); the KICK option's 4.5 s hold time was not tuned.
 
+## Learned skill selector (rough build, card t_9e519da8, 14 Dec 2026)
+
+Code: `football/selector.py` (action interface, obs, decision mask), `football/smdp.py` (SMDP GAE, pure
+functions), `scripts/football/game/train_hier_gpu.py` (SMDP PPO self-play), `bc_selector.py` (BC + DAgger
+from the scripted hierarchical team), `gpu_play.py --blue <selector ckpt>`. Tests: `tests/test_football_selector.py`.
+
+| Action | Option | Target rule |
+|---|---|---|
+| 0..11 | WALK | the 12 game twists (`field.ACTIONS`) |
+| 12 | DRIBBLE | ball + 1 m along the scripted push direction (= hier_team) |
+| 13 | KICK | opponent goal centre (= hier_team) |
+| 14 | KICK = pass | the other non-fallen teammate closest to the opponent goal; none -> goal centre |
+
+Obs: game obs (62 actor / 99 critic in 3v3) + own option state (phase one-hot 6 + time in phase / 8 s,
+clipped to 1) = 69 / 106. Decision only when the option is free (`not committed()`) and the get-up is
+not running the robot; others are sent WALK(stand). Rewards between a robot's decisions are summed with
+gamma^i per 0.2 s tick; GAE runs over each robot's decision chain with gamma^k and (gamma lambda)^k.
+Episode time-out: bootstrap V(final state); open decision at the rollout end: gamma^k V(state now);
+NaN world: the open decision is dropped. With a decision every tick this equals train_gpu's GAE (test).
+
 ## Watching
 
 `uv run scripts/football/game/watch_game.py --blue hier --red scripted --walker avgvx-guard --port 8082`
