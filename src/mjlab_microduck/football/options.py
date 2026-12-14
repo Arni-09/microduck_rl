@@ -224,6 +224,12 @@ class OptionLayer:
         """(W, R) bool: robots whose option can't be changed now (settle / kick / recover)."""
         return self.phase >= PH_SETTLE
 
+    def option_obs(self, t_norm: float = 8.0):
+        """(W, R, 7) the option state a learned selector observes: phase one-hot (6, PHASE_NAMES) + time
+        in the current phase / t_norm, clipped to 1 (a robot that keeps walking never resets t_phase)."""
+        oh = torch.nn.functional.one_hot(self.phase, len(PHASE_NAMES)).float()
+        return torch.cat([oh, (self.t_phase / t_norm).clamp(0.0, 1.0)[..., None]], -1)
+
     def stats(self):
         """Per world, per team (W, 2) sums of every counter + steps per phase."""
         out = {k: v.reshape(self.W, 2, self.npt).sum(-1) for k, v in self.stats_t.items()}
