@@ -9042,3 +9042,79 @@ def roulade_lateral_velocity_penalty(
     """Body-frame lateral (y) linear velocity² — keeps the roll straight."""
     asset: Entity = env.scene[asset_cfg.name]
     return torch.nan_to_num(asset.data.root_link_lin_vel_b[:, 1].pow(2), nan=0.0)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Robot bumps (football: falls in the game, card t_946e6f8b)
+# ─────────────────────────────────────────────────────────────────────────────
+class robot_bump:
+    """Step event: short horizontal force pulses on chosen bodies, like robot-robot contacts in the
+    football game (scripts/football/game/fall_diag.py measures them).
+
+    Every env waits a cooldown, then one bump: a body group is drawn by weight (e.g. trunk / head /
+    feet), a body uniformly inside it, a horizontal direction uniformly, a size dv (m/s, = impulse /
+    robot mass, the unit of the game measurement and of push_by_setting_velocity) and a duration;
+    the force F = m dv / duration (capped at max_force N) is held on that body's CoM for the duration.
+    Unlike push_by_setting_velocity (whole robot, instantaneous) a bump on a foot can trip the robot
+    and one on the head tips it. Use with ``mode="step"``.
+    """
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        p = cfg.params
+        self._asset: Entity = env.scene[p["asset_cfg"].name]
+        self._device = env.device
+        n = env.num_envs
+        ids, group_of = [], []
+        for gi, (names, _w) in enumerate(p["groups"]):
+            b = self._asset.find_bodies(tuple(names), preserve_order=True)[0]
+            assert b, f"robot_bump: no body matches {names}"
+            ids += list(b)
+            group_of += [gi] * len(b)
+        self._body_ids = ids
+        self._group_of = torch.tensor(group_of, device=self._device)
+        self._weights = torch.tensor([float(w) for _n, w in p["groups"]], device=self._device)
+        mj = env.sim.mj_model
+        root = int(mj.body_rootid[int(self._asset.indexing.body_ids[0])])
+        self.mass = float(mj.body_subtreemass[root])
+        self._remaining = torch.zeros(n, device=self._device)
+        self._cooldown = torch.zeros(n, device=self._device)
+        self._active = torch.zeros(n, dtype=torch.bool, device=self._device)
+        self.n_bumps = torch.zeros(n, device=self._device)          # diagnostics / tests
+
+    def __call__(self, env, env_ids, groups, dv_range, duration_s, cooldown_s, max_force, asset_cfg):
+        del env_ids, groups, asset_cfg
+        dt = env.step_dt
+        dev = self._device
+        nb = len(self._body_ids)
+        self._remaining[self._active] -= dt
+        expired = self._active & (self._remaining <= 0)
+        if expired.any():
+            ids = expired.nonzero(as_tuple=False).squeeze(-1)
+            z = torch.zeros(len(ids), nb, 3, device=dev)
+            self._asset.write_external_wrench_to_sim(z, z, env_ids=ids, body_ids=self._body_ids)
+            self._active[ids] = False
+            lo, hi = cooldown_s
+            self._cooldown[ids] = lo + (hi - lo) * torch.rand(len(ids), device=dev)
+        self._cooldown -= dt
+        go = ~self._active & (self._cooldown <= 0)
+        if not go.any():
+            return
+        ids = go.nonzero(as_tuple=False).squeeze(-1)
+        k = len(ids)
+        grp = torch.multinomial(self._weights, k, replacement=True)
+        # a body uniformly inside the drawn group
+        member = (self._group_of[None, :] == grp[:, None]).float()
+        col = torch.multinomial(member, 1).squeeze(-1)
+        ang = (2 * torch.rand(k, device=dev) - 1) * math.pi
+        dv = dv_range[0] + (dv_range[1] - dv_range[0]) * torch.rand(k, device=dev)
+        dur = duration_s[0] + (duration_s[1] - duration_s[0]) * torch.rand(k, device=dev)
+        fmag = (self.mass * dv / dur).clamp(max=max_force)
+        forces = torch.zeros(k, nb, 3, device=dev)
+        ar = torch.arange(k, device=dev)
+        forces[ar, col, 0] = fmag * torch.cos(ang)
+        forces[ar, col, 1] = fmag * torch.sin(ang)
+        self._asset.write_external_wrench_to_sim(forces, torch.zeros_like(forces), env_ids=ids,
+                                                 body_ids=self._body_ids)
+        self._remaining[ids] = dur
+        self._active[ids] = True
+        self.n_bumps[ids] += 1

@@ -104,6 +104,7 @@ from .microduck_roulade_env_cfg import (
     MicroduckRouladeRlCfg,
 )
 from .backlash import make_backlash_variant
+from .microduck_walk_bump_env_cfg import make_walk_bump_env_cfg, MicroduckWalkBumpRlCfg, MicroduckWalkSpeedAvgVxRoughRlCfg
 
 # Standard velocity task
 register_mjlab_task(
@@ -120,6 +121,24 @@ register_mjlab_task(
     env_cfg=make_microduck_velocity_speed_avgvx_env_cfg(),
     play_env_cfg=make_microduck_velocity_speed_avgvx_env_cfg(play=True),
     rl_cfg=MicroduckWalkSpeedAvgVxRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# WalkSpeedAvgVx + robot-robot contact bumps (football falls, card t_946e6f8b).
+register_mjlab_task(
+    task_id="Mjlab-WalkBump-Flat-MicroDuck",
+    env_cfg=make_walk_bump_env_cfg(),
+    play_env_cfg=make_walk_bump_env_cfg(play=True),
+    rl_cfg=MicroduckWalkBumpRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# WalkSpeedAvgVx on the velocity recipe's rough terrain (velstand's ingredient; football falls, card t_946e6f8b).
+register_mjlab_task(
+    task_id="Mjlab-WalkSpeedAvgVx-Rough-MicroDuck",
+    env_cfg=make_microduck_velocity_speed_avgvx_env_cfg(rough=True),
+    play_env_cfg=make_microduck_velocity_speed_avgvx_env_cfg(play=True, rough=True),
+    rl_cfg=MicroduckWalkSpeedAvgVxRoughRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
