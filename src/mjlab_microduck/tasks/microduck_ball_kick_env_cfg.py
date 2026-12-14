@@ -808,6 +808,82 @@ def make_microduck_ball_kick_aim_dirgate_env_cfg(play: bool = False) -> ManagerB
     return cfg
 
 
+# ── BallKickReach: kick the ball from where it is, toward an aim, at a commanded speed (card t_91337096) ────────
+# Why (football game, notebook "Hierarchical team" + selector block): the scripted KICK needs a ~2 s line-up and a
+# >= 4.5 s committed kick; from a random side the line-up takes 5-7 s; in the 3v3 game hier-kick is worth ~0 and the
+# learned selector stops kicking (0.7% -> 0.2%). Kicks still score most goals without opponents (4.8 of 6.0).
+# Measured kick-start distribution (scripts/football/game/record_kick_starts.py, hier-dribble vs scripted, 128 x 60 s,
+# robots near the ball at the selector's 0.2 s decision points): ball x 0.04-0.26 m / y ±0.11 m (p5-p95) from the
+# trunk root, ball speed median 0.10 m/s (p95 0.31), robot speed median 0.15 m/s, yaw rate ±1 rad/s; the hierarchical
+# side is mid-DRIBBLE in 97% of them; the goal lies within ±30 deg of its heading in 56% (±15: 39%).
+# Starts from kick-aim v2 (dirgate@299: aim gain ~0.95). Changes vs its task (BallKickAimWalkStartDirGate):
+#   - reset (reset_kick_reach): 60% recorded game states (robot + ball as recorded, rolling balls included), 20% the
+#     walker line-up bank (kick B's), 20% standing; non-game balls uniform in a reach box, half of them rolling up to
+#     0.35 m/s in any direction. Box and aim range widen with REACH_STAGES from kick B's trained spot box / ±15 deg to
+#     REACH_BOX / ±30 deg (reverse-curriculum: the frontier gets on-policy data; the game rows follow the box).
+#   - ball estimate LIVE (offset from the kick spot + velocity, 1 cm / 0.02 m/s per-episode bias + per-step noise),
+#     frozen at the touch; velocity + the target speed in the body slot (always 0 for kick B: scaled to ~±1 sd).
+#   - kick pay only for KICK_WINDOW_S after the touch (latched by the ball's velocity jump): min(v_fwd / v*, 1) x the
+#     dirgate direction gate; overshoot cost (v_fwd - v*) / v* in the same window. v* ~ U(VSTAR_RANGE) = the pass
+#     input (game ball: travel ~ v^2 / 0.76 m, so 0.6 -> ~0.5 m, 1.0 -> ~1.3 m, 1.4 -> ~2.6 m). The window removes
+#     the episode-long "keep the ball above the cap" incentive (kick B overshoots 1.0 by 35-50%), bounds the pay (no
+#     jackpot) and ends the skill's business ~1 s after the touch: the option layer can hand back then. Time pressure
+#     comes from the discount (gamma 0.99: a touch 0.5 s later is worth 0.78x); no explicit time cost (a per-step cost
+#     would pay for falling = ending the episode).
+#   - Everything else (stand rewards, support foot, regularizers, DR, pushes, 5 s episodes) unchanged.
+REACH_GAME_BANK = "src/mjlab_microduck/tasks/data/kick_reach_game_starts_hierdribble.pt"
+REACH_P_GAME, REACH_P_WALKER = 0.6, 0.2
+REACH_BOX = (0.07, 0.28, -0.12, 0.12)          # ball centre from the trunk root, robot yaw frame (x lo, hi, y lo, hi)
+REACH_AIM_DEG = (15.0, 30.0)                   # aim range at reach 0 / 1
+REACH_ROLL_PROB, REACH_ROLL_MAX = 0.5, 0.35
+REACH_STAGES = [(0, 0.25), (50, 0.5), (100, 0.75), (150, 1.0)]   # (iteration, reach)
+VSTAR_RANGE = (0.6, 1.4)
+KICK_WINDOW_S = 1.0
+REACH_PAY_WEIGHT = 40.0        # x <= 1 for 50 steps: ~2000 per episode, ~dirgate's 12 x ~4.5 s of pay
+REACH_OVERSHOOT_WEIGHT = -20.0
+
+
+def make_microduck_ball_kick_reach_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_ball_kick_aim_dirgate_env_cfg(play=play)
+    walker_bank = cfg.events["walk_start"].params["bank_path"]
+    events = {}
+    for k, v in cfg.events.items():
+        if k in ("walk_start", "reset_ball", "kick_ball_estimate", "kick_aim"):
+            continue
+        events[k] = v
+        if k == "set_ground_state":
+            events["kick_reach"] = EventTermCfg(
+                func=microduck_mdp.reset_kick_reach, mode="reset",
+                params={"game_bank": REACH_GAME_BANK, "walker_bank": walker_bank, "p_game": REACH_P_GAME,
+                        "p_walker": REACH_P_WALKER, "reach": 1.0 if play else REACH_STAGES[0][1],
+                        "full_box": REACH_BOX, "aim_range_deg": REACH_AIM_DEG, "roll_prob": REACH_ROLL_PROB,
+                        "roll_speed_max": REACH_ROLL_MAX, "vstar_range": VSTAR_RANGE},
+            )
+    assert "kick_reach" in events
+    cfg.events = events
+    for grp in ("actor", "critic"):
+        cfg.observations[grp].terms["head_command"] = ObservationTermCfg(
+            func=microduck_mdp.kick_reach_ball_obs, scale=SEE_OBS_SCALE, params={"aim_gain": AIM_GAIN},
+        )
+        cfg.observations[grp].terms["body_command"] = ObservationTermCfg(func=microduck_mdp.kick_reach_cmd_obs)
+    r = cfg.rewards
+    del r["ball_forward_velocity"], r["ball_speed_overshoot"]
+    r["kick_pay"] = RewardTermCfg(
+        func=microduck_mdp.kick_reach_pay, weight=REACH_PAY_WEIGHT,
+        params={"dir_std_deg": AIM_DIR_STD_DEG, "floor": AIM_DIR_FLOOR, "window_s": KICK_WINDOW_S},
+    )
+    r["kick_overshoot"] = RewardTermCfg(
+        func=microduck_mdp.kick_reach_overshoot, weight=REACH_OVERSHOOT_WEIGHT, params={"window_s": KICK_WINDOW_S},
+    )
+    if not play:
+        cfg.curriculum["reach"] = CurriculumTermCfg(
+            func=microduck_mdp.event_param_curriculum,
+            params={"event_name": "kick_reach",
+                    "param_stages": [{"step": it * 24, "params": {"reach": s}} for it, s in REACH_STAGES]},
+        )
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 def _ball_kick_rl_cfg(kick_foot: str) -> RslRlOnPolicyRunnerCfg:
@@ -870,4 +946,8 @@ MicroduckBallKickAimWalkStartRlCfg = dataclasses.replace(
 MicroduckBallKickAimWalkStartDirGateRlCfg = dataclasses.replace(
     MicroduckBallKickRlCfg, experiment_name="ball_kick_aim_walkstart_dirgate", run_name="ball_kick_aim_walkstart_dirgate",
     max_iterations=300, save_interval=50,
+)
+MicroduckBallKickReachRlCfg = dataclasses.replace(
+    MicroduckBallKickRlCfg, experiment_name="ball_kick_reach", run_name="ball_kick_reach",
+    max_iterations=500, save_interval=50,
 )

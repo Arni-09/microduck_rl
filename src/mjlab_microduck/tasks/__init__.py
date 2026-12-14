@@ -51,9 +51,11 @@ from .microduck_ball_kick_env_cfg import (
     make_microduck_ball_kick_see_env_cfg,
     make_microduck_ball_kick_aim_env_cfg,
     make_microduck_ball_kick_aim_dirgate_env_cfg,
+    make_microduck_ball_kick_reach_env_cfg,
     MicroduckBallKickAimRlCfg,
     MicroduckBallKickAimWalkStartRlCfg,
     MicroduckBallKickAimWalkStartDirGateRlCfg,
+    MicroduckBallKickReachRlCfg,
     MicroduckBallKickRlCfg,
     MicroduckBallKickSeeRlCfg,
     MicroduckBallKickLeftRlCfg,
@@ -242,6 +244,15 @@ register_mjlab_task(
     env_cfg=make_microduck_ball_kick_aim_dirgate_env_cfg(),
     play_env_cfg=make_microduck_ball_kick_aim_dirgate_env_cfg(play=True),
     rl_cfg=MicroduckBallKickAimWalkStartDirGateRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+# Reach: kick the ball from where it is (game kick-start states, rolling balls, ±30 deg aim) at a commanded ball speed
+# (the pass input), pay windowed 1 s after the touch (card t_91337096).
+register_mjlab_task(
+    task_id="Mjlab-BallKickReach-Flat-MicroDuck",
+    env_cfg=make_microduck_ball_kick_reach_env_cfg(),
+    play_env_cfg=make_microduck_ball_kick_reach_env_cfg(play=True),
+    rl_cfg=MicroduckBallKickReachRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

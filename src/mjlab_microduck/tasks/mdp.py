@@ -6608,6 +6608,23 @@ def reset_robot_from_state_bank(
     if len(ids) == 0:
         return
     st = bank[torch.randint(len(bank), (len(ids),), device=env.device)]
+    _write_robot_bank_state(env, ids, st, asset_name)
+
+
+def _load_state_bank(path: str, device) -> dict:
+    """A state bank file (repo-relative or absolute) as a dict of tensors on ``device``; ``states`` converted to the
+    native width when the bank was recorded on the legacy (pre-2026-12) model."""
+    path = path if os.path.isabs(path) else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", path)
+    raw = torch.load(path, map_location="cpu")
+    out = {k: v.to(device, dtype=torch.float) for k, v in raw.items() if isinstance(v, torch.Tensor)}
+    if out["states"].shape[1] == LEGACY_STATE_BANK_WIDTH:
+        out["states"] = legacy_state_bank_to_layout(out["states"])
+    assert out["states"].shape[1] == STATE_BANK_WIDTH, out["states"].shape
+    return out
+
+
+def _write_robot_bank_state(env: ManagerBasedRlEnv, ids: torch.Tensor, st: torch.Tensor, asset_name: str = "robot"):
+    """Write bank states ``st`` (len(ids), STATE_BANK_WIDTH) into envs ``ids``, keeping their x, y and yaw."""
     robot: Entity = env.scene[asset_name]
     sid = torch.as_tensor(_servo_joint_ids(env, robot), device=env.device, dtype=torch.long)
     _, _, yaw = _quat_rpy(env.sim.data.qpos[ids, 3:7])
@@ -6699,6 +6716,246 @@ def ball_forward_velocity_aimed(
     e = torch.atan2(lat, fwd)
     gate = floor + (1.0 - floor) * torch.exp(-(e / math.radians(dir_std_deg)) ** 2)
     return torch.nan_to_num(fwd.clamp(0.0, max_speed) * gate, nan=0.0)
+
+
+# ── BallKickReach: kick the ball from where it is (card t_91337096) ────────────────────────────────────────────
+# One episode = one kick from a game-like start: the robot mid-dribble / mid-walk / standing, the ball anywhere in a
+# reach box in front of it, possibly rolling, an aim (± range, + = left) and a target ball speed (the pass input).
+# State lives in env._kr (lazily allocated); _kick_reach_update advances it once per env step (every reward / obs
+# term calls it, the first call of a step does the work):
+#   touched   latched when the ball's XY velocity jumps by > touch_dv within one policy step (a strike; the 15 g ball
+#             decelerates ~0.003 m/s per step on its own, a slow foot push never latches) -> the pay window opens
+#   t_touch   episode time of the touch; the kick pay runs for window_s after it, then nothing more is paid
+#   hold      the actor's ball estimate (offset from the kick spot + velocity, robot yaw frame) with a per-episode
+#             bias + per-step noise; live before the touch, frozen at its last pre-touch value afterwards (the kicked
+#             ball's speed never enters the obs, and nothing pays for following the ball)
+
+KICK_REACH_SPOT = (0.105, -0.042)   # kick B's nominal ball spot (robot yaw frame, m): the obs reference
+
+
+def _kick_reach_buffers(env: ManagerBasedRlEnv):
+    kr = env.__dict__.get("_kr")
+    if kr is None:
+        n, d = env.num_envs, env.device
+        from types import SimpleNamespace
+        kr = SimpleNamespace(
+            touched=torch.zeros(n, dtype=torch.bool, device=d), t_touch=torch.zeros(n, device=d),
+            vstar=torch.ones(n, device=d), prev_v=torch.zeros(n, 2, device=d),
+            bias=torch.zeros(n, 4, device=d), hold=torch.zeros(n, 4, device=d), held0=torch.zeros(n, 4, device=d),
+            noise_std=torch.zeros(4, device=d), touch_dv=0.15, step=-1)
+        env._kr = kr
+    return kr
+
+
+def _kick_reach_ball_yaw(env: ManagerBasedRlEnv, ids=None, asset_name: str = "ball"):
+    """(n, 4) [ball x - spot x, ball y - spot y, ball vx, ball vy] in the robot yaw frame, read from qpos/qvel."""
+    robot: Entity = env.scene["robot"]
+    ball: Entity = env.scene[asset_name]
+    qpos, qvel = env.sim.data.qpos, env.sim.data.qvel
+    if ids is not None:
+        qpos, qvel = qpos[ids], qvel[ids]
+    r = qpos[:, robot.indexing.free_joint_q_adr]
+    b = qpos[:, ball.indexing.free_joint_q_adr]
+    bv = qvel[:, ball.indexing.free_joint_v_adr]
+    _, _, yaw = _quat_rpy(r[:, 3:7])
+    c, s = torch.cos(yaw), torch.sin(yaw)
+    dx, dy = b[:, 0] - r[:, 0], b[:, 1] - r[:, 1]
+    return torch.stack([c * dx + s * dy - KICK_REACH_SPOT[0], -s * dx + c * dy - KICK_REACH_SPOT[1],
+                        c * bv[:, 0] + s * bv[:, 1], -s * bv[:, 0] + c * bv[:, 1]], dim=1)
+
+
+def _kick_reach_update(env: ManagerBasedRlEnv, asset_name: str = "ball"):
+    kr = _kick_reach_buffers(env)
+    if kr.step == env.common_step_counter:
+        return kr
+    kr.step = env.common_step_counter
+    v = torch.nan_to_num(env.scene[asset_name].data.root_link_lin_vel_w[:, :2])
+    jump = (v - kr.prev_v).norm(dim=1) > kr.touch_dv
+    t_now = env.episode_length_buf.float() * env.step_dt
+    new = jump & ~kr.touched
+    kr.t_touch = torch.where(new, t_now, kr.t_touch)
+    kr.touched |= jump
+    kr.prev_v = v
+    live = torch.nan_to_num(_kick_reach_ball_yaw(env, asset_name=asset_name)) + kr.bias + \
+        torch.randn(env.num_envs, 4, device=env.device) * kr.noise_std
+    kr.hold = torch.where(kr.touched[:, None], kr.hold, live)
+    return kr
+
+
+def reset_kick_reach(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    game_bank: str,
+    walker_bank: str,
+    p_game: float = 0.6,
+    p_walker: float = 0.2,
+    reach: float = 1.0,
+    spot_box: tuple = (-0.025, 0.025, -0.04, 0.04),
+    full_box: tuple = (0.07, 0.28, -0.12, 0.12),
+    game_box: tuple = (0.05, 0.30, -0.13, 0.13),
+    roll_prob: float = 0.5,
+    roll_speed_max: float = 0.35,
+    aim_range_deg: tuple = (15.0, 30.0),
+    vstar_range: tuple = (0.6, 1.4),
+    est_bias_std: tuple = (0.01, 0.01, 0.02, 0.02),
+    est_noise_std: tuple = (0.003, 0.003, 0.03, 0.03),
+    ball_jitter: float = 0.01,
+    touch_dv: float = 0.15,
+    ball_radius: float = 0.035,
+    asset_name: str = "ball",
+    fixed: dict | None = None,
+):
+    """BallKickReach reset (register right after set_ground_state; replaces walk_start / reset_ball / kick_aim /
+    kick_ball_estimate of the BallKickAim chain).
+
+    Robot: with p_game a recorded GAME state (scripts/football/game/record_kick_starts.py: robots near the ball at the
+    selector's decision points, mostly mid-dribble), with p_walker a walker line-up handover (kick B's bank), else the
+    standing spawn of set_ground_state. Ball: game starts keep their recorded ball offset + velocity (+ ball_jitter);
+    the others get a uniform offset in the box and, with roll_prob, a rolling ball (speed U(0, reach * max), any
+    direction). The box (robot yaw frame, ball centre from the trunk root) interpolates with ``reach`` (curriculum)
+    from spot_box (kick B's trained ±2.5 / ±4 cm round KICK_REACH_SPOT, given as offsets from the spot) to full_box;
+    game rows are drawn among those whose ball lies in the current box ∩ game_box. Aim: U(± (lo + reach (hi - lo)))
+    deg, rotating the kick direction (heading at reset). Target ball speed U(vstar_range) m/s.
+    ``fixed`` (exams): per-env tensors over ALL envs {robot: long 0 stand / 1 game row / 2 walker row, row: long,
+    ball: (N, 2) yaw-frame position from the root, vel: (N, 2), aim: rad, vstar} replace the random draws.
+    """
+    if env_ids is None or len(env_ids) == 0:
+        return
+    dev = env.device
+    ids = env_ids.to(dev).long()
+    n = len(ids)
+    banks = env.__dict__.get("_kr_banks")
+    if banks is None:
+        banks = env._kr_banks = {"game": _load_state_bank(game_bank, dev), "walker": _load_state_bank(walker_bank, dev)}
+    g, w = banks["game"], banks["walker"]
+    sx, sy = KICK_REACH_SPOT
+    lo = [sx + spot_box[0], sx + spot_box[1], sy + spot_box[2], sy + spot_box[3]]
+    box = [a + reach * (b - a) for a, b in zip(lo, full_box)]
+    fx = None if fixed is None else {k: (v.to(dev)[ids] if isinstance(v, torch.Tensor) else v) for k, v in fixed.items()}
+
+    # -- robot source
+    if fx is None:
+        u = torch.rand(n, device=dev)
+        src = torch.where(u < p_game, 1, torch.where(u < p_game + p_walker, 2, 0))
+    else:
+        src = fx["robot"].long()
+    gb = g["ball_rel"]
+    ok = (gb[:, 0] >= max(box[0], game_box[0])) & (gb[:, 0] <= min(box[1], game_box[1])) & \
+         (gb[:, 1] >= max(box[2], game_box[2])) & (gb[:, 1] <= min(box[3], game_box[3]))
+    pool = ok.nonzero().squeeze(1)
+    if len(pool) == 0:
+        pool = torch.arange(len(gb), device=dev)
+    row = pool[torch.randint(len(pool), (n,), device=dev)] if fx is None else fx["row"].long()
+    is_g, is_w = src == 1, src == 2
+    if is_g.any():
+        _write_robot_bank_state(env, ids[is_g], g["states"][row[is_g]])
+    if is_w.any():
+        wrow = torch.randint(len(w["states"]), (n,), device=dev) if fx is None else fx["row"].long() % len(w["states"])
+        _write_robot_bank_state(env, ids[is_w], w["states"][wrow[is_w]])
+
+    # -- ball (yaw frame -> world)
+    if fx is None:
+        pos = torch.stack([box[0] + torch.rand(n, device=dev) * (box[1] - box[0]),
+                           box[2] + torch.rand(n, device=dev) * (box[3] - box[2])], 1)
+        ang = torch.rand(n, device=dev) * 2 * math.pi
+        spd = torch.rand(n, device=dev) * roll_speed_max * reach * (torch.rand(n, device=dev) < roll_prob).float()
+        vel = torch.stack([spd * torch.cos(ang), spd * torch.sin(ang)], 1)
+        pos = torch.where(is_g[:, None], gb[row] + (torch.rand(n, 2, device=dev) * 2 - 1) * ball_jitter, pos)
+        vel = torch.where(is_g[:, None], g["ball_vel"][row], vel)
+    else:
+        pos, vel = fx["ball"].float(), fx["vel"].float()
+    robot: Entity = env.scene["robot"]
+    ball: Entity = env.scene[asset_name]
+    root = env.sim.data.qpos[ids][:, robot.indexing.free_joint_q_adr]
+    _, _, yaw = _quat_rpy(root[:, 3:7])
+    c, s = torch.cos(yaw), torch.sin(yaw)
+    pose = torch.zeros(n, 7, device=dev)
+    pose[:, 0] = root[:, 0] + c * pos[:, 0] - s * pos[:, 1]
+    pose[:, 1] = root[:, 1] + s * pos[:, 0] + c * pos[:, 1]
+    pose[:, 2] = env.scene.terrain.env_origins[ids, 2] + ball_radius
+    pose[:, 3] = 1.0
+    vw = torch.stack([c * vel[:, 0] - s * vel[:, 1], s * vel[:, 0] + c * vel[:, 1]], 1)
+    bvel = torch.zeros(n, 6, device=dev)
+    bvel[:, :2] = vw
+    bvel[:, 3], bvel[:, 4] = -vw[:, 1] / ball_radius, vw[:, 0] / ball_radius    # rolling, no slip
+    ball.write_root_link_pose_to_sim(pose, ids)
+    ball.write_root_link_velocity_to_sim(bvel, ids)
+
+    # -- aim (kick direction = heading rotated by the aim) and target speed
+    amax = math.radians(aim_range_deg[0] + reach * (aim_range_deg[1] - aim_range_deg[0]))
+    a = (torch.rand(n, device=dev) * 2 - 1) * amax if fx is None else fx["aim"].float()
+    if not hasattr(env, "_kick_aim"):
+        env._kick_aim = torch.zeros(env.num_envs, device=dev)
+    env._kick_aim[ids] = a
+    kd = _ball_kick_dir(env)
+    kd[ids, 0], kd[ids, 1] = torch.cos(yaw + a), torch.sin(yaw + a)
+    kr = _kick_reach_buffers(env)
+    kr.vstar[ids] = (vstar_range[0] + torch.rand(n, device=dev) * (vstar_range[1] - vstar_range[0])) if fx is None \
+        else fx["vstar"].float()
+
+    # -- touch latch + ball estimate
+    kr.touch_dv = touch_dv
+    kr.noise_std = torch.as_tensor(est_noise_std, device=dev, dtype=torch.float)
+    kr.touched[ids] = False
+    kr.t_touch[ids] = 0.0
+    kr.prev_v[ids] = vw
+    kr.bias[ids] = torch.randn(n, 4, device=dev) * torch.as_tensor(est_bias_std, device=dev, dtype=torch.float)
+    true = torch.cat([pos - torch.tensor(KICK_REACH_SPOT, device=dev), vel], 1)
+    kr.hold[ids] = true + kr.bias[ids]
+    kr.held0[ids] = kr.hold[ids]
+
+
+def kick_reach_ball_obs(env: ManagerBasedRlEnv, aim_gain: float = 0.2, held: bool = False) -> torch.Tensor:
+    """Head-command slot (4): [ball x - spot, ball y - spot, aim * aim_gain, 0], yaw frame, m / rad; term scale 0.25 as
+    kick_aim_obs (same meaning as kick B's slot, which held the offset measured at reset). ``held`` = kick B's view:
+    the estimate taken at reset, never updated (exam baseline for kick B / dirgate)."""
+    kr = _kick_reach_update(env)
+    out = torch.zeros(env.num_envs, 4, device=env.device)
+    out[:, :2] = (kr.held0 if held else kr.hold)[:, :2]
+    if hasattr(env, "_kick_aim"):
+        out[:, 2] = env._kick_aim * aim_gain
+    return out
+
+
+def kick_reach_cmd_obs(env: ManagerBasedRlEnv, vel_scale: float = 0.033, vstar_mid: float = 1.0,
+                       vstar_scale: float = 0.025) -> torch.Tensor:
+    """Body-command slot (6): [ball vx, ball vy] * vel_scale (yaw frame, frozen at the touch), (target speed - mid) *
+    vstar_scale, 0, 0, 0. The slot was always 0 for kick B (normalizer std 0 -> divisor 0.01, and with ~3.7e8 samples
+    behind it the running stats barely move in a few hundred iterations), so the scales put the trained ranges at
+    about ±1 after normalizing: 0.3 m/s -> 0.01, target 0.6 / 1.4 -> ∓0.01."""
+    kr = _kick_reach_update(env)
+    out = torch.zeros(env.num_envs, 6, device=env.device)
+    out[:, :2] = kr.hold[:, 2:4] * vel_scale
+    out[:, 2] = (kr.vstar - vstar_mid) * vstar_scale
+    return out
+
+
+def kick_reach_pay(env: ManagerBasedRlEnv, asset_name: str = "ball", dir_std_deg: float = 12.0, floor: float = 0.3,
+                   window_s: float = 1.0) -> torch.Tensor:
+    """Kick pay: for window_s after the touch, min(v_fwd / v*, 1) * direction gate (ball_forward_velocity_aimed's gate:
+    floor + (1 - floor) exp(-(e / dir_std)^2), e vs the aimed direction). 0 before the touch (a ball already rolling
+    toward the aim pays nothing) and after the window (bounded: at most window_s / dt steps of 1 per episode; the
+    discount makes an earlier touch worth more). Positive reward -> positive weight."""
+    kr = _kick_reach_update(env, asset_name)
+    v = torch.nan_to_num(env.scene[asset_name].data.root_link_lin_vel_w[:, :2])
+    kd = _ball_kick_dir(env)
+    fwd = (v * kd).sum(dim=1)
+    lat = v[:, 1] * kd[:, 0] - v[:, 0] * kd[:, 1]
+    gate = floor + (1.0 - floor) * torch.exp(-(torch.atan2(lat, fwd) / math.radians(dir_std_deg)) ** 2)
+    on = kr.touched & (env.episode_length_buf.float() * env.step_dt - kr.t_touch <= window_s)
+    return torch.where(on, (fwd.clamp(min=0.0) / kr.vstar).clamp(max=1.0) * gate, 0.0)
+
+
+def kick_reach_overshoot(env: ManagerBasedRlEnv, asset_name: str = "ball", window_s: float = 1.0,
+                         max_rel: float = 5.0) -> torch.Tensor:
+    """Ball speed along the aim above the target, relative: clamp((v_fwd - v*) / v*, 0, max_rel), inside the same
+    window as kick_reach_pay. A cost (>= 0): use a NEGATIVE weight. With the pay window the "keep the ball above
+    the cap for longer" incentive of the episode-long pay is gone, so the kick speed lands near v*."""
+    kr = _kick_reach_update(env, asset_name)
+    v = torch.nan_to_num(env.scene[asset_name].data.root_link_lin_vel_w[:, :2])
+    fwd = (v * _ball_kick_dir(env)).sum(dim=1)
+    on = kr.touched & (env.episode_length_buf.float() * env.step_dt - kr.t_touch <= window_s)
+    return torch.where(on, ((fwd - kr.vstar) / kr.vstar).clamp(0.0, max_rel), 0.0)
 
 
 def single_foot_grounded_reward(
