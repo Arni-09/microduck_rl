@@ -103,7 +103,13 @@ def resolve_walker(spec) -> WalkerSpec:
         kw = {}
         for kv in over.split(","):
             k, v = kv.split("=")
-            kw[k] = None if v.lower() == "none" else float(v)
+            if v.lower() == "none":
+                kw[k] = None
+            else:
+                try:
+                    kw[k] = float(v)
+                except ValueError:          # a path (walk=..., getup=...)
+                    kw[k] = v
         return dataclasses.replace(base, name=spec, **kw)
     if spec in WALKERS:
         return WALKERS[spec]
@@ -111,7 +117,14 @@ def resolve_walker(spec) -> WalkerSpec:
 
 
 class MlpPolicy(torch.nn.Module):
-    """obs normalizer + ELU MLP (61 -> 14), from an exported ONNX or an rsl_rl checkpoint."""
+    """obs normalizer + ELU MLP, from an exported ONNX or an rsl_rl checkpoint.
+
+    Every caller feeds the legacy 61D obs and reads 14 actions. A mouth-aware network (65 -> 15,
+    layout.py, every policy trained on the 2026-12 model) is run behind an adapter, the way the
+    daemon runs it with the mouth owned by the robot (layout.DEFAULT_MOUTH_OWNER): the game holds
+    the mouth servo closed (-5 deg, physics.py), so the network sees mouth position = the target,
+    velocity 0, last action = the target, mouth command = closed, and its mouth action is dropped.
+    (Constants, not the measured mouth state: the held servo stays within ~1 deg of its target.)"""
 
     def __init__(self, mean, div, layers):
         super().__init__()
@@ -123,18 +136,33 @@ class MlpPolicy(torch.nn.Module):
             lin.weight.data.copy_(w.float())
             lin.bias.data.copy_(b.float())
             self.lin.append(lin)
-        assert self.lin[0].in_features == OBS_DIM and self.lin[-1].out_features == ACT_DIM, (
-            f"expected a legacy {OBS_DIM}D -> {ACT_DIM} walker, got "
-            f"{self.lin[0].in_features} -> {self.lin[-1].out_features}")
+        from mjlab_microduck import layout as L
+        io = (self.lin[0].in_features, self.lin[-1].out_features)
+        assert io in ((OBS_DIM, ACT_DIM), (L.OBS_LEN, L.ACTION_LEN)), (
+            f"expected a legacy {OBS_DIM}D -> {ACT_DIM} or a {L.OBS_LEN}D -> {L.ACTION_LEN} walker, got {io}")
+        self.mouth_aware = io == (L.OBS_LEN, L.ACTION_LEN)
+        if self.mouth_aware:
+            m = L.MOUTH_CLOSED - L.MOUTH_HOME
+            base = torch.zeros(L.OBS_LEN)
+            base[L.OBS["joint_pos"][0] + L.MOUTH] = m
+            base[L.OBS["last_action"][0] + L.MOUTH] = m
+            base[L.OBS["mouth"][0]] = m
+            self.register_buffer("obs_base", base)
+            self.register_buffer("obs_idx", torch.as_tensor(L.legacy_obs_index(), dtype=torch.long))
+            self.register_buffer("act_idx", torch.as_tensor(L.legacy_action_index(), dtype=torch.long))
 
     @torch.no_grad()
     def forward(self, obs):
+        if self.mouth_aware:
+            full = self.obs_base.expand(obs.shape[:-1] + self.obs_base.shape).clone()
+            full[..., self.obs_idx] = obs
+            obs = full
         x = (obs - self.mean) / self.div
         for i, lin in enumerate(self.lin):
             x = lin(x)
             if i < len(self.lin) - 1:
                 x = torch.nn.functional.elu(x)
-        return x
+        return x[..., self.act_idx] if self.mouth_aware else x
 
     @classmethod
     def from_onnx(cls, path):
