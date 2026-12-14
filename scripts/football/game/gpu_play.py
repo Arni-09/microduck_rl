@@ -114,9 +114,10 @@ def make_env(W, duration, seed, device="cuda:0", walker="velstand", n_per_team=F
 
 
 def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_walker=None, red_walker=None,
-         skill_cfg=None, **env_kw):
+         skill_cfg=None, ll_callback=None, **env_kw):
     """Returns (summary dict, per-match list). Worlds [0, matches/2) have blue = team 0,
     the rest blue = team 1 (sides swapped). env_kw: walker, n_per_team, pitch, actions.
+    ll_callback(phys) runs after every 50 Hz low-level step (diagnostics, e.g. fall_diag.py).
     blue_walker / red_walker (default: env_kw walker) give each side its own walker; with them or a
     hierarchical controller (`hier*`) the option layer (football/options.py) runs the robots."""
     W = matches
@@ -171,7 +172,7 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
         close = d.gather(1, j[:, None]).squeeze(1) < 0.25
         poss[torch.arange(W, device=dev), j // NPT] += close.float()
         ball_x += st["ball_pos"][:, 0]
-        obs, _, _, done, info = env.step(torch.cat([t0, t1], 1))
+        obs, _, _, done, info = env.step(torch.cat([t0, t1], 1), callback=ll_callback)
         falls += info["falls_team"].float()
         if "nan_worlds" in info:
             nan_w |= info["nan_worlds"]
