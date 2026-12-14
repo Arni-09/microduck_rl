@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """GPU tournament: many full-physics football matches at once (football/gpu_env.py).
 
-Controllers: `scripted`, `stand`, `random`, a checkpoint path (greedy) or
-`sample:<path>`. Formation kickoffs, half of the matches with sides swapped.
+Controllers: `scripted`, `stand`, `random`, `hier[-kick|-dribble]`, a checkpoint path (greedy) or
+`sample:<path>`; a skill-selector checkpoint (football/selector.py) runs on the option layer. Formation kickoffs, half of the matches with sides swapped.
 Every player runs the same low-level walker (--walker, football/walkers.py).
 Runs on cuda:0 = GPU0 (CUDA_VISIBLE_DEVICES defaults to 0: GPU1 is the local LLM).
 
@@ -29,6 +29,13 @@ from mjlab_microduck.football.gpu_env import GpuEnvCfg, GpuFootballEnv, scripted
 from mjlab_microduck.football.gpu_physics import GpuPhysicsCfg  # noqa: E402
 
 
+def _is_selector(spec):
+    if spec in ("scripted", "stand", "random") or spec.startswith("hier"):
+        return False
+    from mjlab_microduck.football.selector import is_selector_ckpt
+    return is_selector_ckpt(spec.split(":", 1)[1] if spec.startswith("sample:") else spec)
+
+
 class Ctl:
     """spec -> callable(state, obs_team (W,npt,D), team) -> (W,npt) long actions.
     `hier[-kick|-dribble][:k=v,...]` = the scripted hierarchical team (football/hier_team.py): it
@@ -41,10 +48,18 @@ class Ctl:
         self.cur = {}            # random controller: held primitive per team side
         self.net = None
         self.layer, self.hier, self.opts = layer, None, {}
+        self.sel = None
         if spec.startswith("hier"):
             from mjlab_microduck.football.hier_team import hier_cfg
             assert layer is not None, "a hierarchical team needs the option layer"
             self.hier = hier_cfg(spec)
+        elif _is_selector(spec):          # learned skill selector (football/selector.py): 69D -> 15 options
+            from mjlab_microduck.football.selector import load_selector
+            assert layer is not None, "a skill selector needs the option layer"
+            path = spec.split(":", 1)[1] if spec.startswith("sample:") else spec
+            self.sel, ck = load_selector(path, device)
+            assert ck.get("n_per_team", F.N_PER_TEAM) == npt, f"{path} was trained for another team size"
+            self.greedy = not spec.startswith("sample:")
         elif spec not in ("scripted", "stand", "random"):
             from mjlab_microduck.football.policy import ActorCritic
             path = spec.split(":", 1)[1] if spec.startswith("sample:") else spec
@@ -63,6 +78,15 @@ class Ctl:
             acts, o, tg = hier_team_t(st, team, self.pitch, self.layer, self.hier)
             self.opts[team] = (o, tg)
             return acts
+        if self.sel is not None:
+            from mjlab_microduck.football import selector as S
+            sl = slice(team * self.npt, (team + 1) * self.npt)
+            logits = self.sel.actor(torch.cat([obs, self.layer.option_obs(S.T_PHASE_NORM)[:, sl]], -1))
+            a = logits.argmax(-1) if self.greedy else torch.distributions.Categorical(logits=logits).sample()
+            a = torch.where(S.decision_mask(self.layer, self.layer.ph.recovering)[:, sl], a, 0)   # as in training
+            walk, o, tg = S.selector_to_options(a, st, team, self.pitch)
+            self.opts[team] = (o, tg)
+            return walk
         if self.spec == "scripted":
             return scripted_team_t(st, team, self.pitch)
         if self.spec == "stand":
@@ -98,7 +122,8 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
     W = matches
     walker = env_kw.get("walker", "velstand")
     bw, rw = blue_walker or walker, red_walker or walker
-    use_layer = blue.startswith("hier") or red.startswith("hier") or bw != walker or rw != walker
+    use_layer = (blue.startswith("hier") or red.startswith("hier") or bw != walker or rw != walker
+                 or _is_selector(blue) or _is_selector(red))
     if env is None:
         env = make_env(W, duration, seed, device, **env_kw)
     NPT = env.npt
@@ -133,7 +158,7 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
         t1 = torch.where(swap[:, None], a_b1, a_r1)
         if layer is not None:
             def opt_of(ctl, team):
-                if team in ctl.opts and ctl.hier is not None:
+                if team in ctl.opts:
                     return ctl.opts[team]
                 return (torch.zeros(W, NPT, dtype=torch.long, device=dev), torch.zeros(W, NPT, 2, device=dev))
             (ob0, gb0), (or0, gr0) = opt_of(cb, 0), opt_of(cr, 0)
