@@ -106,6 +106,9 @@ class Ctl:
         return torch.distributions.Categorical(logits=logits).sample()
 
 
+ROLE_SWITCH_M = 0.3      # m: another robot this much deeper than the current last man takes the role
+
+
 def make_env(W, duration, seed, device="cuda:0", walker="velstand", n_per_team=F.N_PER_TEAM,
              pitch=F.DEFAULT_PITCH, actions=None):
     return GpuFootballEnv(GpuEnvCfg(episode_s=duration, random_kickoff_prob=0.0, stagger=False, actions=actions,
@@ -150,9 +153,23 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
     kick_goals = torch.zeros(W, 2, device=dev)
     nan_w = torch.zeros(W, dtype=torch.bool, device=dev)     # worlds whose physics blew up (frozen from then on)
     ball_x = torch.zeros(W, device=dev)
+    # Roles: the "last man" of a team = its robot deepest toward its own goal (team-frame x). deep_n counts each
+    # robot's steps as last man; keeper switches (hysteresis ROLE_SWITCH_M: another robot >= 0.3 m deeper) count role
+    # changes. One robot last man ~100% of the time = a fixed defender; 1/npt = the role fully shared.
+    deep_n = torch.zeros(W, 2, NPT, device=dev)
+    keeper = None
+    role_sw = torch.zeros(W, 2, device=dev)
     steps = int(round(duration / F.HL_DT))
     for _ in range(steps):
         st = env.state()
+        depth = torch.stack([st["pos"][:, :NPT, 0], -st["pos"][:, NPT:, 0]], 1)        # (W, 2, NPT), low = deep
+        deepest = depth.argmin(-1)
+        deep_n += torch.nn.functional.one_hot(deepest, NPT).float()
+        if keeper is None:
+            keeper = deepest.clone()
+        sw = depth.min(-1).values < depth.gather(-1, keeper[..., None]).squeeze(-1) - ROLE_SWITCH_M
+        keeper = torch.where(sw, deepest, keeper)
+        role_sw += sw.float()
         a_b0, a_r0 = cb(st, obs[:, :NPT], 0), cr(st, obs[:, :NPT], 0)       # controller playing team 0
         a_b1, a_r1 = cb(st, obs[:, NPT:], 1), cr(st, obs[:, NPT:], 1)       # ... team 1
         t0 = torch.where(swap[:, None], a_r0, a_b0)
@@ -204,6 +221,11 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
              blue_possession_share=float(blue_p.sum()) / tot_p if tot_p > 0 else float("nan"),
              blue_getup_s_per_match=float(blue_r.mean()), red_getup_s_per_match=float(red_r.mean()),
              mean_ball_x_blue_attack=float(bx.mean()))
+    top = deep_n.max(-1).values / steps                                       # (W, 2) share of the main last man
+    for nm, col in (("blue", 0), ("red", 1)):
+        s[f"{nm}_roles"] = dict(last_man_top_share=float(side(top, col).mean()),
+                                last_man_switches_per_match=float(side(role_sw, col).mean()),
+                                fixed_last_man_matches=float((side(top, col) >= 0.9).float().mean()))
     if layer is not None:     # option metrics per side (per match; kicks/dribbles are 0 for walk-only teams)
         L = layer.stats()
         L["kick_goals"] = kick_goals
@@ -248,6 +270,11 @@ def fmt(tag, s):
 
 def fmt_skills(s):
     out = []
+    if "blue_roles" in s:
+        out.append("  roles (last man = deepest robot): " + " | ".join(
+            f"{nm} top {s[f'{nm}_roles']['last_man_top_share']:.2f}, switches "
+            f"{s[f'{nm}_roles']['last_man_switches_per_match']:.1f}/match, fixed (>= 0.9) "
+            f"{s[f'{nm}_roles']['fixed_last_man_matches']:.0%}" for nm in ("blue", "red")))
     for nm in ("blue", "red"):
         k = s.get(f"{nm}_skills")
         if not k or (k["kick_requests"] == 0 and k["dribble_starts"] == 0):
