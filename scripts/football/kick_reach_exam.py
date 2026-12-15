@@ -104,6 +104,8 @@ def run(ckpt, held, reps, seed):
     p_1s = torch.zeros(N, 2, device=u.device)
     have_1s = torch.zeros(N, dtype=torch.bool, device=u.device)
     vmax = torch.zeros(N, device=u.device)
+    v_launch = torch.zeros(N, 2, device=u.device)        # ball velocity 0.2 s after the touch (BallKickLaunch's score)
+    have_launch = torch.zeros(N, dtype=torch.bool, device=u.device)
     ready = torch.full((N,), float("nan"), device=u.device)
     with torch.inference_mode():
         for k in range(STEPS):
@@ -123,6 +125,9 @@ def run(ckpt, held, reps, seed):
             upd = alive & (since <= 1.0)
             p_1s = torch.where(upd[:, None], bp, p_1s)
             have_1s |= upd
+            nl = alive & kr.launched & ~have_launch
+            v_launch = torch.where(nl[:, None], kr.v_launch, v_launch)
+            have_launch |= nl
             tilt = torch.acos((-robot.data.projected_gravity_b[:, 2]).clamp(-1, 1))
             rd = alive & torch.isnan(ready) & (since >= 0.3) & (tilt < READY_TILT)
             ready = torch.where(rd, torch.tensor(t, device=u.device), ready)
@@ -131,9 +136,11 @@ def run(ckpt, held, reps, seed):
     d = p_1s - p_touch
     ang = torch.rad2deg(torch.atan2(kd[:, 0] * d[:, 1] - kd[:, 1] * d[:, 0], (kd * d).sum(1)))
     touched = ~torch.isnan(t_touch) & have_1s & (d.norm(dim=1) > 0.05)
+    l_ang = torch.rad2deg(torch.atan2(kd[:, 0] * v_launch[:, 1] - kd[:, 1] * v_launch[:, 0], (kd * v_launch).sum(1)))
+    l_fwd = (kd * v_launch).sum(1)
     out, i0 = [], 0
     hdr = (f"{'row':32s} {'n':>4} {'touch':>6} {'t_touch':>8} {'dir err (+=left)':>17} {'|err|<=10':>9} "
-           f"{'kick m/s':>9} {'v*':>4} {'ready s':>8} {'falls':>6} {'crouch':>6}")
+           f"{'kick m/s':>9} {'v*':>4} {'ready s':>8} {'falls':>6} {'crouch':>6} {'launch dir':>10} {'launch v':>8}")
     print(f"\nkick-reach exam  {ckpt}  {'HELD obs (kick B view)' if held else 'live obs'}  seed {seed}  "
           f"({STEPS / 50:.1f} s, pushes off)\n{hdr}")
     for name, n in rows:
@@ -148,12 +155,15 @@ def run(ckpt, held, reps, seed):
         r["dir_sd"] = float(a.std()) if len(a) > 1 else float("nan")
         r["within10"] = float((a.abs() <= 10).float().mean()) if len(a) else float("nan")
         r["kick_speed"] = float(vmax[s][tc].mean()) if tc.any() else float("nan")
+        tl = tc & have_launch[s]
+        r["launch_dir"] = float(l_ang[s][tl].mean()) if tl.any() else float("nan")
+        r["launch_speed"] = float(l_fwd[s][tl].mean()) if tl.any() else float("nan")
         rr = ready[s][tc]
         r["ready_s"] = float(rr[~torch.isnan(rr)].mean()) if (~torch.isnan(rr)).any() else float("nan")
         out.append(r)
         print(f"{name:32s} {n:4d} {r['touched']:6.0%} {r['t_touch']:7.2f}s {r['dir_mean']:+8.1f} ± {r['dir_sd']:4.1f}° "
               f"{r['within10']:9.0%} {r['kick_speed']:9.2f} {r['vstar']:4.1f} {r['ready_s']:7.2f}s {r['falls']:6.0%} "
-              f"{r['crouched']:6.0%}")
+              f"{r['crouched']:6.0%} {r['launch_dir']:+9.1f}° {r['launch_speed']:8.2f}")
     env.close()
     return out
 
