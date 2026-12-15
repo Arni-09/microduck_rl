@@ -208,3 +208,40 @@ def test_launch_direction_gate_floor():
         mdp.kick_launch_pay(env)
     pay = mdp.kick_launch_pay(env, floor=0.1, speed_scale=0.3)
     assert torch.allclose(pay, 0.1 * torch.exp(-kr.vstar / 0.3), atol=1e-5)   # v_fwd = 0, floor only
+
+
+# ------------------------------------------------------------------- BallKickLaunchDirLaplace (Filip 15 Dec)
+LL = "Mjlab-BallKickLaunchDirLaplace-Flat-MicroDuck"
+
+
+def test_dir_laplace_cfg_changes_only_the_direction_shape():
+    for play in (False, True):
+        l, ll = load_env_cfg(L, play=play), load_env_cfg(LL, play=play)
+        tl, tll = _terms(l), _terms(ll)
+        assert set(tl) == set(tll)
+        for k in tl:
+            if k != "kick_launch":
+                assert tl[k] == tll[k], k
+        p0, p1 = tl["kick_launch"][2], tll["kick_launch"][2]
+        assert tl["kick_launch"][:2] == tll["kick_launch"][:2]
+        assert p1 == {**p0, "dir_std_deg": 20.0, "dir_shape": "laplace"}
+        assert list(l.events) == list(ll.events) and set(l.curriculum) == set(ll.curriculum)
+    assert load_rl_cfg(LL).experiment_name == "ball_kick_launch_dirlaplace"
+
+
+def test_dir_laplace_has_slope_where_the_gauss_is_flat():
+    env, kr = _fake()
+    kr.vstar[:] = 1.0
+    deg = torch.tensor([10.0, 30.0, 35.0])
+    v = torch.stack([torch.cos(torch.deg2rad(deg)), torch.sin(torch.deg2rad(deg))], 1)
+    v = v / torch.cos(torch.deg2rad(deg))[:, None]                  # v_fwd = 1.0 = v* -> speed factor 1
+    _step(env, v)
+    mdp.kick_launch_pay(env)
+    for _ in range(round(mdp.KICK_LAUNCH_S / 0.02)):
+        _step(env, v)
+        mdp.kick_launch_pay(env)
+    lap = mdp.kick_launch_pay(env, dir_std_deg=20.0, floor=0.1, dir_shape="laplace")
+    gau = mdp.kick_launch_pay(env, dir_std_deg=12.0, floor=0.1)
+    assert torch.allclose(lap, 0.1 + 0.9 * torch.exp(-deg / 20.0), atol=1e-4)
+    assert torch.allclose(gau, 0.1 + 0.9 * torch.exp(-(deg / 12.0) ** 2), atol=1e-4)
+    assert (lap[1] - lap[2]) > 20 * (gau[1] - gau[2])               # 30 -> 35 deg: Laplace still pays the improvement

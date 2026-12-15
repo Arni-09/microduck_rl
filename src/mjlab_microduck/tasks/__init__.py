@@ -53,11 +53,13 @@ from .microduck_ball_kick_env_cfg import (
     make_microduck_ball_kick_aim_dirgate_env_cfg,
     make_microduck_ball_kick_reach_env_cfg,
     make_microduck_ball_kick_launch_env_cfg,
+    make_microduck_ball_kick_launch_dir_laplace_env_cfg,
     MicroduckBallKickAimRlCfg,
     MicroduckBallKickAimWalkStartRlCfg,
     MicroduckBallKickAimWalkStartDirGateRlCfg,
     MicroduckBallKickReachRlCfg,
     MicroduckBallKickLaunchRlCfg,
+    MicroduckBallKickLaunchDirLaplaceRlCfg,
     MicroduckBallKickRlCfg,
     MicroduckBallKickSeeRlCfg,
     MicroduckBallKickLeftRlCfg,
@@ -282,6 +284,14 @@ register_mjlab_task(
     env_cfg=make_microduck_ball_kick_launch_env_cfg(),
     play_env_cfg=make_microduck_ball_kick_launch_env_cfg(play=True),
     rl_cfg=MicroduckBallKickLaunchRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+# Launch with a Laplace direction term exp(-|e| / 20 deg): slope at every direction error (Filip 15 Dec).
+register_mjlab_task(
+    task_id="Mjlab-BallKickLaunchDirLaplace-Flat-MicroDuck",
+    env_cfg=make_microduck_ball_kick_launch_dir_laplace_env_cfg(),
+    play_env_cfg=make_microduck_ball_kick_launch_dir_laplace_env_cfg(play=True),
+    rl_cfg=MicroduckBallKickLaunchDirLaplaceRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

@@ -912,6 +912,23 @@ def make_microduck_ball_kick_launch_env_cfg(play: bool = False) -> ManagerBasedR
     return cfg
 
 
+# ── BallKickLaunchDirLaplace: the launch pay with a Laplace direction term (Filip 15 Dec, go) ──────────────────────
+# Why (notebook "Kick launch reward" Result, launch@200): speed control works (launch slope 0.74) but direction did not
+# move (game within 10 deg 34-39%, side rows +35/-15, aim +-25 half realised): the Gaussian 12-deg gate has slope
+# 0.016/deg at 20 deg, 0.0007 at 30, 0.0001 at 35 -> errors past ~25 deg all pay the floor. exp(-|e| / 20 deg) keeps a
+# slope everywhere (0.026/deg at 20, 0.0078 at 35 with the 0.9 factor). ONE change: the direction shape (floor 0.1, speed
+# Laplace, weight, window unchanged). Note at e = 0..10 deg the Laplace is lower than the Gaussian (0.61 vs 0.55 at 10)
+# -> a slightly smaller pay mass for kicks that are already good; accepted (relative advantage is what PPO sees).
+LAUNCH_DIR_LAPLACE_DEG = 20.0
+
+
+def make_microduck_ball_kick_launch_dir_laplace_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_ball_kick_launch_env_cfg(play=play)
+    cfg.rewards["kick_launch"].params = {**cfg.rewards["kick_launch"].params, "dir_std_deg": LAUNCH_DIR_LAPLACE_DEG,
+                                         "dir_shape": "laplace"}
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 def _ball_kick_rl_cfg(kick_foot: str) -> RslRlOnPolicyRunnerCfg:
@@ -981,5 +998,9 @@ MicroduckBallKickReachRlCfg = dataclasses.replace(
 )
 MicroduckBallKickLaunchRlCfg = dataclasses.replace(
     MicroduckBallKickRlCfg, experiment_name="ball_kick_launch", run_name="ball_kick_launch",
+    max_iterations=300, save_interval=50,
+)
+MicroduckBallKickLaunchDirLaplaceRlCfg = dataclasses.replace(
+    MicroduckBallKickRlCfg, experiment_name="ball_kick_launch_dirlaplace", run_name="ball_kick_launch_dirlaplace",
     max_iterations=300, save_interval=50,
 )

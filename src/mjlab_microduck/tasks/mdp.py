@@ -6958,7 +6958,7 @@ def kick_reach_pay(env: ManagerBasedRlEnv, asset_name: str = "ball", dir_std_deg
 
 
 def kick_launch_pay(env: ManagerBasedRlEnv, asset_name: str = "ball", dir_std_deg: float = 12.0, floor: float = 0.1,
-                    speed_scale: float = 0.3, window_s: float = 1.0) -> torch.Tensor:
+                    speed_scale: float = 0.3, window_s: float = 1.0, dir_shape: str = "gauss") -> torch.Tensor:
     """BallKickLaunch kick pay (card t_cc54e853): score the LAUNCH, not the rolling ball. At launch_s after the touch
     the ball velocity is latched; from then until window_s after the touch pay every step
         exp(-|v_fwd - v*| / speed_scale) * (floor + (1 - floor) exp(-(e / dir_std)^2)),  e = launch dir vs the aim.
@@ -6972,7 +6972,11 @@ def kick_launch_pay(env: ManagerBasedRlEnv, asset_name: str = "ball", dir_std_de
     v = kr.v_launch
     fwd = (v * kd).sum(dim=1)
     lat = v[:, 1] * kd[:, 0] - v[:, 0] * kd[:, 1]
-    gate = floor + (1.0 - floor) * torch.exp(-(torch.atan2(lat, fwd) / math.radians(dir_std_deg)) ** 2)
+    e = torch.atan2(lat, fwd) / math.radians(dir_std_deg)
+    # "gauss": exp(-e^2), flat beyond ~2 std (BallKickLaunch: 12 deg std -> slope 0.0007/deg at 30 deg, side rows at
+    # +35 deg never pulled in). "laplace": exp(-|e|), slope at every error (dir_std_deg = scale, BallKickLaunchDirLaplace).
+    shape = torch.exp(-e.abs()) if dir_shape == "laplace" else torch.exp(-e ** 2)
+    gate = floor + (1.0 - floor) * shape
     score = torch.exp(-(fwd - kr.vstar).abs() / speed_scale) * gate
     on = kr.launched & (env.episode_length_buf.float() * env.step_dt - kr.t_touch <= window_s)
     return torch.where(on, score, 0.0)
