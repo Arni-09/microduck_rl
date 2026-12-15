@@ -173,8 +173,9 @@ def _dyn_second(s, ids, att, b, layer, team, pitch, cfg, acts):
     d_att = torch.linalg.norm(pos[ar, ids[att]] - b, dim=-1)
     d_opp = (torch.linalg.norm(pos[:, opp] - b[:, None], dim=-1) + 10.0 * fallen[:, opp].float()).min(1).values
     want_cover = (b[:, 0] < 0.0) | (d_opp < d_att)
-    mode = _layer_buf(layer, "_dyn_cover", (Wn, N), torch.bool, dev)        # per world robot: True = cover
-    tin = _layer_buf(layer, "_dyn_t", (Wn, N), torch.float, dev)            # time the other mode has been wanted
+    tag = f"{abs(hash(cfg)) % 10 ** 8}"            # own role state per variant (BC labels with two dyn teachers at once)
+    mode = _layer_buf(layer, f"_dyn_cover_{tag}", (Wn, N), torch.bool, dev)  # per world robot: True = cover
+    tin = _layer_buf(layer, f"_dyn_t_{tag}", (Wn, N), torch.float, dev)      # time the other mode has been wanted
     cur = mode[ar, gs]
     t_other = torch.where(want_cover != cur, tin[ar, gs] + 0.2, torch.zeros_like(tin[ar, gs]))
     flip = t_other >= cfg.role_hold_s
