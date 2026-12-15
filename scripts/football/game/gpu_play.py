@@ -152,10 +152,14 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
         blue_is = torch.where(swap[:, None], team_of[None] == 1, team_of[None] == 0)   # (W, R)
         import dataclasses
         sc = skill_cfg or SkillCfg()
+        km_b = km_r = None
         if kick_mode is not None or skill_cfg is None:
-            sc = dataclasses.replace(sc, kick_mode=kick_mode or kick_mode_for(blue, red))
+            km_b, km_r = (kick_mode, kick_mode) if kick_mode else (kick_mode_for(blue), kick_mode_for(red))
+            sc = dataclasses.replace(sc, kick_mode=km_b if km_b == km_r else "mixed")
         layer = OptionLayer(env.phys, sc, walker_names=(bw, rw),
                             walker_of=torch.where(blue_is, 0, 1), seed=seed)
+        if sc.kick_mode == "mixed":       # each side keeps the kick its controller was built / trained for
+            layer.reach_of = torch.where(blue_is, km_b == "reach", km_r == "reach")
         env.phys.option_layer = layer
     obs, _ = env.reset_all()
     env.t.zero_()
@@ -266,7 +270,8 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
                 fell_in_kick=float(g["fell_in_kick"].mean()),
                 dribble_starts=float(g["dribble_starts"].mean()), dribble_lost=float(g["dribble_lost"].mean()),
                 fell_in_dribble=float(g["fell_in_dribble"].mean()),
-                kick_mode=layer.cfg.kick_mode, kick_touches=float(g["kick_touches"].mean()),
+                kick_mode=(layer.cfg.kick_mode if layer.cfg.kick_mode != "mixed" else
+                           ((km_b if col == 0 else km_r))), kick_touches=float(g["kick_touches"].mean()),
                 kick_no_touch=float(g["kick_no_touch"].mean()),
                 kicks_without_approach=float(g["kick_from_spot"].mean()),
                 kick_vstar=float(g["kick_vstar_sum"].sum()) / max(float(g["kicks"].sum()), 1),

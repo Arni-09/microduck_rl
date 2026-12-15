@@ -106,7 +106,7 @@ def collect(a, gk, clone, seed, dev, opp_net):
             walk = torch.where(lm, walk, opp_w)
             agree += float(((ca == lab) & dm & lm).sum())
         n_dec += float((dm & lm).sum())
-        rec = dm & (lm | (hd_opp & (a.teacher == "hier-dribble"))) & ~nanw[:, None]
+        rec = dm & (lm | (hd_opp & (a.teacher == "hier-dribble") & a.record_opp)) & ~nanw[:, None]
         X.append(sobs[rec])
         Y.append(torch.where(lm, lab, hd_a)[rec])
         obs, cobs, _, _, info = env.step(walk)
@@ -167,6 +167,8 @@ def main():
     ap.add_argument("--teacher", default="hier-dribble", help="hier_team spec that labels (and drives in round 0)")
     ap.add_argument("--teacher-alt", default="hier", help="second teacher in 1 - p_teacher of the worlds")
     ap.add_argument("--p-teacher", type=float, default=0.9)
+    ap.add_argument("--no-record-opp", dest="record_opp", action="store_false",
+                    help="don't add hier-dribble OPPONENTS' decisions as data when hier-dribble teaches (3v3 recipe did)")
     ap.add_argument("--kick-mode", choices=["lineup", "reach"], default=None,
                     help="option-layer KICK (default: reach if a teacher spec needs it)")
     ap.add_argument("--label-smoothing", type=float, default=0.03,

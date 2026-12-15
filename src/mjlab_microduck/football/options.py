@@ -190,8 +190,12 @@ class OptionLayer:
             self.getup_pols.append(gcache.get(s.getup))
         self.dribble = walkers.load_policy(cfg.dribble).to(dev)
         self.kick = walkers.load_policy(cfg.kick).to(dev)
-        self.reach = cfg.kick_mode == "reach"
-        assert cfg.kick_mode in ("lineup", "reach"), cfg.kick_mode
+        # kick_mode "mixed": per-robot choice (reach_of (W, R) bool, True = reach kick), e.g. a reach-kick team
+        # against a kick-B team in one game; "reach" / "lineup" = every robot.
+        assert cfg.kick_mode in ("lineup", "reach", "mixed"), cfg.kick_mode
+        self.reach = cfg.kick_mode != "lineup"
+        self.reach_of = torch.full((W, R), cfg.kick_mode == "reach", dtype=torch.bool, device=dev)
+        self.lineup_any = cfg.kick_mode != "reach"
         if self.reach:
             self.kick2 = walkers.load_policy(cfg.kick2).to(dev)
             self.k2_touched = torch.zeros(W, R, dtype=torch.bool, device=dev)
@@ -427,10 +431,12 @@ class OptionLayer:
         t = self.t_phase + dt
         new = ph_.clone()
 
-        if self.reach:
-            new = self._reach_transitions(ph, ph_, t, new, bx, by, bdist, aim, yaw_err, bb, bv, tilt, fallen)
-        else:
-            new = self._lineup_transitions(ph, ph_, t, new, ex, ey, bdist, aim, yaw_err, bb, tilt, fallen)
+        if self.reach:      # robots on the other kick see phase -1 (no transition fires for them)
+            ph_r = ph_ if not self.lineup_any else torch.where(self.reach_of, ph_, -1)
+            new = self._reach_transitions(ph, ph_r, t, new, bx, by, bdist, aim, yaw_err, bb, bv, tilt, fallen)
+        if self.lineup_any:
+            ph_l = ph_ if not self.reach else torch.where(self.reach_of, -1, ph_)
+            new = self._lineup_transitions(ph, ph_l, t, new, ex, ey, bdist, aim, yaw_err, bb, tilt, fallen)
         # -- launch tracking (kick + recover)
         track = ((ph_ == PH_KICK) | (ph_ == PH_RECOVER)) & ~self.launched
         bspd = torch.linalg.norm(bv, dim=-1)[:, None].expand(-1, self.R)
@@ -478,10 +484,12 @@ class OptionLayer:
         cmd[..., :3] = ph.twist                                              # WALK: the HL twist
         lu = P == PH_LINEUP
         if lu.any():
-            if self.reach:      # approach: ball on the spot, facing the aim minus the kick's natural offset
-                ltw = lineup_twist(pos, yaw, bb, aim - math.radians(c.kick2_off_deg), c.kick2_approach_spot)
-            else:
+            if not self.reach:
                 ltw = lineup_twist(pos, yaw, bb, aim, c.kick_spot)
+            else:               # approach: ball on the spot, facing the aim minus the kick's natural offset
+                ltw = lineup_twist(pos, yaw, bb, aim - math.radians(c.kick2_off_deg), c.kick2_approach_spot)
+                if self.lineup_any:
+                    ltw = torch.where(self.reach_of[..., None], ltw, lineup_twist(pos, yaw, bb, aim, c.kick_spot))
             cmd[..., :3] = torch.where(lu[..., None], ltw, cmd[..., :3])
         still = (P == PH_SETTLE) | (P == PH_RECOVER)
         cmd[..., :3] = torch.where(still[..., None], 0.0, cmd[..., :3])
@@ -506,6 +514,9 @@ class OptionLayer:
             od[..., CMD] = dcmd
             a = torch.where(dr[..., None], self.dribble(od), a)
         kk = P == PH_KICK
+        kk_all = kk
+        if self.reach and self.lineup_any:
+            kk = kk_all & self.reach_of
         if kk.any() and self.reach:      # reach kick: BallKickReach's command block (mdp.kick_reach_*_obs)
             bvx = cy * bv[:, None, 0] + sy_ * bv[:, None, 1]                 # ball velocity, robot yaw frame
             bvy = -sy_ * bv[:, None, 0] + cy * bv[:, None, 1]
@@ -521,7 +532,9 @@ class OptionLayer:
             kcmd[..., 9] = (self.k2_vstar - 1.0) * 0.025
             ok_[..., CMD] = kcmd
             a = torch.where(kk[..., None], self.kick2(ok_), a)
-        elif kk.any():
+        if self.reach and self.lineup_any:
+            kk = kk_all & ~self.reach_of
+        if kk.any() and self.lineup_any:
             ok_ = obs.clone()
             kcmd = torch.zeros(self.W, self.R, 13, device=self.dev)
             kcmd[..., 3:5] = self.kick_est * c.kick_obs_scale
@@ -534,7 +547,7 @@ class OptionLayer:
         og[..., CMD] = 0.0
         any_rec = torch.zeros_like(ph.recovering)
         for k, (spec, gp) in enumerate(zip(self.specs, self.getup_pols)):
-            sel = (self.walker_of == k) & ~kk
+            sel = (self.walker_of == k) & ~kk_all
             if gp is None or not sel.any():
                 continue
             if spec.getup_max_s is None:
