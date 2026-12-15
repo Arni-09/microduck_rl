@@ -41,6 +41,9 @@ SKILLS["dribble_head"] = ("Mjlab-DribbleHead-Flat-MicroDuck", SKILLS["dribble"][
 REPS = int(os.environ.get("EXAM_REPS", 8))  # robots per row (16+ when comparing checkpoints)
 SEED = int(os.environ.get("EXAM_SEED", 0))  # rerun with another seed to see the exam's own noise
 SETTLE, STEPS = 100, 950  # 2 s start ignored; 19 s (episode = 20 s)
+# Heading drift on the straight rows (asked turn 0): world-yaw change / 5 s per robot, over the first 5 s
+# (start from standing included, as in a game handover) and over 2-7 s (steady gait).
+DRIFT_WINDOWS = ((0, 250), (100, 350))  # policy steps (50 Hz)
 # Constraint rows per robot. Training cfgs allocate 1500 for rough terrain; flat exams peak at ~56
 # (measured on dribble2) and the solver pays for every allocated row. Exact unless it overflows,
 # which run() checks.
@@ -101,6 +104,8 @@ def run(ckpts, skill, a, b):
     head_sum, head_sq, head_v2 = torch.zeros(N, 3), torch.zeros(N, 3), torch.zeros(N)
     nefc = wp.to_torch(u.sim.wp_data.nefc)  # live view of constraint rows per robot
     peak = torch.zeros((), dtype=nefc.dtype)
+    yaw_at = {}  # step -> unwrapped world yaw (N,)
+    yaw_prev, yaw_unw = None, torch.zeros(N)
     u.reset(seed=SEED)
     set_cmd()
     obs = env.get_observations()
@@ -109,6 +114,14 @@ def run(ckpts, skill, a, b):
             set_cmd()
             obs, _, _, _ = env.step(torch.cat([p(obs[s]) for p, s in zip(policies, slices)]))
             peak = torch.maximum(peak, nefc.max())
+            yaw = robot.data.heading_w.detach().to(yaw_unw.device).clone()
+            if yaw_prev is not None:
+                yaw_unw += torch.remainder(yaw - yaw_prev + torch.pi, 2 * torch.pi) - torch.pi
+            yaw_prev = yaw
+            if any(t + 1 in w for w in DRIFT_WINDOWS):
+                yaw_at[t + 1] = yaw_unw.clone()
+            if t == 0:
+                yaw_at[0] = yaw_unw.clone()
             fell |= alive & tm.get_term("fell_over")
             if has_ball:
                 lost |= alive & tm.get_term("ball_lost")
@@ -133,6 +146,7 @@ def run(ckpts, skill, a, b):
     hm = head_sum / n[:, None]
     hs = (head_sq / n[:, None] - hm.square()).clamp(min=0).sqrt()
     hv = (head_v2 / n).sqrt()
+    drifts = [(yaw_at[b] - yaw_at[a]) / ((b - a) * u.step_dt) for a, b in DRIFT_WINDOWS]
     out = []
     for k in range(len(ckpts)):
         res = []
@@ -141,7 +155,10 @@ def run(ckpts, skill, a, b):
             res.append((vx[s].mean().item(), wz[s].mean().item(), fell[s].float().mean().item(),
                         1 - lost[s].float().mean().item() if has_ball else None, bd[s].mean().item(),
                         vis[s].mean().item(), hm[s].mean(0).tolist(), hs[s].mean(0).tolist(), hv[s].mean().item(),
-                        2 * wz[s].std().item() / REPS ** 0.5, 2 * vx[s].std().item() / REPS ** 0.5))
+                        2 * wz[s].std().item() / REPS ** 0.5, 2 * vx[s].std().item() / REPS ** 0.5,
+                        [(d[s][~fell[s]].mean().item(), d[s][~fell[s]].abs().mean().item(),
+                          d[s][~fell[s]].abs().max().item()) if (~fell[s]).any()
+                         else (float("nan"),) * 3 for d in drifts]))
         out.append(res)
     return out
 
@@ -151,17 +168,20 @@ def report(ckpt, skill, res):
     print(f"\n{skill} exam  {ckpt}  ({REPS} robots per row, seed {SEED}, {STEPS / 50:.0f} s, no pushes)")
     print(f"{'asked fwd/turn':>16} {'went fwd/turn':>21} {'falls':>6}"
           + (f" {'ball kept':>9} {'ball dist':>9} {'in view':>7}" if has_ball else "")
-          + f"  {'head Δ neck/pitch/yaw (±sd)':>30} {'head rms':>8}  result")
+          + f"  {'head Δ neck/pitch/yaw (±sd)':>30} {'head rms':>8}"
+          + f"  {'drift 0-5s / 2-7s (mean |mean| max) r/s':>44}  result")
     ok_all = True
-    for (cx, cz), (mx, mz, f, kept, dist, vis, hm, hs, hv, mz_ci, mx_ci) in zip(rows, res):
+    for (cx, cz), (mx, mz, f, kept, dist, vis, hm, hs, hv, mz_ci, mx_ci, dr) in zip(rows, res):
         ok = abs(mx - cx) <= SPEED_TOL and abs(mz - cz) <= TURN_TOL and f <= MAX_FALLS and (not has_ball or kept >= MIN_BALL_KEPT)
         ok_all &= ok
         line = f"{cx:+7.2f} / {cz:+5.2f}  {mx:+7.3f}±{mx_ci:.3f} / {mz:+5.2f}±{mz_ci:.2f} (err {mx - cx:+.3f})  {f:6.0%}"
         if has_ball:
             line += f" {kept:9.0%} {dist:8.2f}m {vis:7.0%}"
         line += "  " + " ".join(f"{a:+.2f}±{b:.2f}" for a, b in zip(hm, hs)) + f" {hv:6.2f}r/s"
+        line += "  " + (" / ".join(f"{m:+.3f} {a:.3f} {x:.3f}" for m, a, x in dr) if cz == 0 and cx != 0 else " " * 44)
         print(line + ("  pass" if ok else "  FAIL"))
     print("speed/turn ±x = 2 SE across the row's robots: a change between checkpoints smaller than that is noise")
+    print("drift = heading change / 5 s on straight rows (world yaw), signed mean, mean |drift|, worst robot; not graded")
     print(f"marks: speed ±{SPEED_TOL} m/s, turn ±{TURN_TOL} rad/s, falls ≤{MAX_FALLS:.0%}"
           + (f", ball kept ≥{MIN_BALL_KEPT:.0%}" if has_ball else ""))
     print(f"SKILL {'PASSED' if ok_all else 'FAILED'}")
