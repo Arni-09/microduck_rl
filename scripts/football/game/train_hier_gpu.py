@@ -56,8 +56,8 @@ def hier_selector_actions(st, pitch, layer, cfg):
     """The scripted hierarchical team on both sides: selector actions (W, N) + its walk twists (W, N)."""
     a, w = [], []
     for team in (0, 1):
-        acts, opts, _ = hier_team_t(st, team, pitch, layer, cfg)
-        a.append(S.hier_to_selector(acts, opts))
+        acts, opts, tg = hier_team_t(st, team, pitch, layer, cfg)
+        a.append(S.hier_to_selector(acts, opts, tg, team, pitch))
         w.append(acts)
     return torch.cat(a, 1), torch.cat(w, 1)
 
@@ -65,7 +65,8 @@ def hier_selector_actions(st, pitch, layer, cfg):
 def make_ckpt(net, opt, it, a, lr, npt):
     return dict(model=net.state_dict(), opt=opt.state_dict() if opt is not None else None, iter=it,
                 hidden=(256, 256), args=vars(a), lr=lr, n_per_team=npt, walker=a.walker, selector=True,
-                n_options=S.N_OPTIONS, actor_dim=S.sel_actor_dim(npt), critic_dim=S.sel_critic_dim(npt))
+                n_options=S.N_OPTIONS, actor_dim=S.sel_actor_dim(npt), critic_dim=S.sel_critic_dim(npt),
+                kick_mode=getattr(a, "kick_mode", None) or "lineup", pitch=list(getattr(a, "pitch", [])))
 
 
 def main():
@@ -102,6 +103,10 @@ def main():
     ap.add_argument("--anchor-beta", type=float, default=0.05)
     ap.add_argument("--critic-warmup", type=int, default=0, help="first N iterations update the critic only")
     ap.add_argument("--kl-target", type=float, default=0.005)
+    ap.add_argument("--kick-mode", choices=["lineup", "reach"], default=None,
+                    help="option-layer KICK (default: the init checkpoint's, else reach if --opp-scripted needs it)")
+    ap.add_argument("--eval-every", type=int, default=0, help="save + start a background eval every N iterations")
+    ap.add_argument("--eval-cmd", default=None, help="shell command run (background) with {ckpt} after each eval save")
     ap.add_argument("--device", default="cuda:0")
     add_game_args(ap)
     ap.set_defaults(walker="avgvx-guard")
@@ -123,6 +128,9 @@ def main():
     start_it = int(ck.get("iter", 0))
     if a.anchor is None and start_it == 0:
         a.anchor = a.init
+    if a.kick_mode is None:
+        from mjlab_microduck.football.hier_team import needs_reach_kick
+        a.kick_mode = ck.get("kick_mode") or ("reach" if needs_reach_kick(a.opp_scripted) else "lineup")
     with open(os.path.join(run_dir, "cfg.json"), "w") as f:
         json.dump(dict(vars(a), start_iter=start_it), f, indent=1)
 
@@ -159,7 +167,9 @@ def main():
         reward=RewardCfg(goal=a.w_goal, ball=a.w_ball, approach=a.w_approach, fall=a.w_fall), actions=gk["actions"],
         physics=GpuPhysicsCfg(num_worlds=a.worlds, device=str(dev), seed=a.seed, walker=gk["walker"],
                               n_per_team=NPT, pitch=gk["pitch"])))
-    layer = O.OptionLayer(env.phys, walker_names=(a.walker,), seed=a.seed)
+    import dataclasses
+    layer = O.OptionLayer(env.phys, dataclasses.replace(O.SkillCfg(), kick_mode=a.kick_mode), walker_names=(a.walker,),
+                          seed=a.seed)
     env.phys.option_layer = layer
     hcfg = hier_cfg(a.opp_scripted)
     W, T = a.worlds, a.horizon
@@ -364,10 +374,22 @@ def main():
               f"{el / 60:.0f} min" + (" | critic warm-up" if warm else ""), flush=True)
         if (it + 1 - start_it) % a.snapshot_every == 0:
             pool.append({k: v.detach().cpu().clone() for k, v in net.state_dict().items()})
-        if (it + 1) % a.save_every == 0 or it == start_it + a.iters - 1:
+        ev = a.eval_every > 0 and (it + 1 - start_it) % a.eval_every == 0
+        if (it + 1) % a.save_every == 0 or it == start_it + a.iters - 1 or ev:
             ckp = make_ckpt(net, opt, it + 1, a, lr, NPT)
             torch.save(ckp, os.path.join(run_dir, f"model_{it + 1}.pt"))
             torch.save(ckp, os.path.join(run_dir, "policy.pt"))
+        if ev and a.eval_cmd:
+            import subprocess
+            subprocess.Popen(a.eval_cmd.format(ckpt=os.path.join(run_dir, f"model_{it + 1}.pt"), it=it + 1),
+                             shell=True, start_new_session=True)
+        stop_file = os.path.join(run_dir, "STOP")
+        if os.path.exists(stop_file):
+            print(f"[stop] {stop_file} found after it {it}: saving and stopping", flush=True)
+            ckp = make_ckpt(net, opt, it + 1, a, lr, NPT)
+            torch.save(ckp, os.path.join(run_dir, f"model_{it + 1}.pt"))
+            torch.save(ckp, os.path.join(run_dir, "policy.pt"))
+            break
 
 
 if __name__ == "__main__":

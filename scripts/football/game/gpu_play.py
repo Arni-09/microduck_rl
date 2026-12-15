@@ -29,6 +29,19 @@ from mjlab_microduck.football.gpu_env import GpuEnvCfg, GpuFootballEnv, scripted
 from mjlab_microduck.football.gpu_physics import GpuPhysicsCfg  # noqa: E402
 
 
+def kick_mode_for(*specs):
+    """'reach' if any controller needs the reach kick (hier-*kick2*, a selector trained with it), else 'lineup'."""
+    from mjlab_microduck.football.hier_team import needs_reach_kick
+    for sp in specs:
+        if needs_reach_kick(sp):
+            return "reach"
+        if _is_selector(sp):
+            path = sp.split(":", 1)[1] if sp.startswith("sample:") else sp
+            if torch.load(path, map_location="cpu", weights_only=False).get("kick_mode", "lineup") == "reach":
+                return "reach"
+    return "lineup"
+
+
 def _is_selector(spec):
     if spec in ("scripted", "stand", "random") or spec.startswith("hier"):
         return False
@@ -117,7 +130,7 @@ def make_env(W, duration, seed, device="cuda:0", walker="velstand", n_per_team=F
 
 
 def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_walker=None, red_walker=None,
-         skill_cfg=None, ll_callback=None, **env_kw):
+         skill_cfg=None, ll_callback=None, kick_mode=None, **env_kw):
     """Returns (summary dict, per-match list). Worlds [0, matches/2) have blue = team 0,
     the rest blue = team 1 (sides swapped). env_kw: walker, n_per_team, pitch, actions.
     ll_callback(phys) runs after every 50 Hz low-level step (diagnostics, e.g. fall_diag.py).
@@ -137,7 +150,11 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
         from mjlab_microduck.football.options import OptionLayer, SkillCfg
         team_of = torch.arange(2 * NPT, device=device) // NPT                  # (R,) team of each robot
         blue_is = torch.where(swap[:, None], team_of[None] == 1, team_of[None] == 0)   # (W, R)
-        layer = OptionLayer(env.phys, skill_cfg or SkillCfg(), walker_names=(bw, rw),
+        import dataclasses
+        sc = skill_cfg or SkillCfg()
+        if kick_mode is not None or skill_cfg is None:
+            sc = dataclasses.replace(sc, kick_mode=kick_mode or kick_mode_for(blue, red))
+        layer = OptionLayer(env.phys, sc, walker_names=(bw, rw),
                             walker_of=torch.where(blue_is, 0, 1), seed=seed)
         env.phys.option_layer = layer
     obs, _ = env.reset_all()
@@ -249,6 +266,12 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
                 fell_in_kick=float(g["fell_in_kick"].mean()),
                 dribble_starts=float(g["dribble_starts"].mean()), dribble_lost=float(g["dribble_lost"].mean()),
                 fell_in_dribble=float(g["fell_in_dribble"].mean()),
+                kick_mode=layer.cfg.kick_mode, kick_touches=float(g["kick_touches"].mean()),
+                kick_no_touch=float(g["kick_no_touch"].mean()),
+                kicks_without_approach=float(g["kick_from_spot"].mean()),
+                kick_vstar=float(g["kick_vstar_sum"].sum()) / max(float(g["kicks"].sum()), 1),
+                kick_launch_v=float(g["kick_launch_v_sum"].sum()) / max(float(g["kick_launch_n"].sum()), 1),
+                kick_s_mean=float(g["kick_kick_s_sum"].sum()) / max(float(g["kicks"].sum()), 1),
                 time_share={p: float(g[f"steps_{p}"].sum()) / (hl_robot_steps * W) for p in
                             ("walk", "dribble", "lineup", "settle", "kick", "recover")})
     per = [dict(blue_goals=int(b), red_goals=int(r), blue_falls=int(bf), red_falls=int(rf),
@@ -286,7 +309,11 @@ def fmt_skills(s):
                    f"{k['kick_dir_within_10_share']:.0%} within 10 deg, "
                    f"{k['kick_ball_speed']:.2f} m/s; line-up {k['lineup_s_mean']:.1f} s, timeouts "
                    f"{k['lineup_timeouts']:.2f}, ball gone {k['ball_gone']:.2f}, interrupted {k['interrupted']:.2f}, "
-                   f"fell {k['fell_in_kick']:.2f}) | dribbles {k['dribble_starts']:.1f}/match (lost "
+                   f"fell {k['fell_in_kick']:.2f}"
+                   + (f"; REACH: touches {k['kick_touches']:.2f}, no touch {k['kick_no_touch']:.2f}, no approach "
+                      f"{k['kicks_without_approach']:.2f}, v* {k['kick_vstar']:.2f}, launch v {k['kick_launch_v']:.2f}, "
+                      f"kick {k['kick_s_mean']:.2f} s" if k.get("kick_mode") == "reach" else "")
+                   + f") | dribbles {k['dribble_starts']:.1f}/match (lost "
                    f"{k['dribble_lost']:.2f}, fell {k['fell_in_dribble']:.2f}) | time: "
                    + " ".join(f"{p} {v:.3f}" for p, v in ts.items()))
     return "\n".join(out)
@@ -323,6 +350,8 @@ if __name__ == "__main__":
     ap.add_argument("--red-walker", default=None, help="red side's walker (default --walker); uses the option layer")
     ap.add_argument("--kick-offset", type=float, default=None, help="SkillCfg.kick_dir_offset_deg")
     ap.add_argument("--kick-gain", type=float, default=None, help="SkillCfg.kick_dir_gain")
+    ap.add_argument("--kick-mode", choices=["lineup", "reach"], default=None,
+                    help="option-layer KICK (default: reach if a controller needs it, see kick_mode_for)")
     a = ap.parse_args()
     skill_cfg = None
     if a.kick_offset is not None or a.kick_gain is not None:
@@ -332,7 +361,7 @@ if __name__ == "__main__":
                                                                           ("kick_dir_gain", a.kick_gain)) if v is not None})
     t0 = time.time()
     s, per = play(a.blue, a.red, a.matches, a.duration, a.seed, blue_walker=a.blue_walker, red_walker=a.red_walker,
-                  skill_cfg=skill_cfg, **game_kw(a))
+                  skill_cfg=skill_cfg, kick_mode=a.kick_mode, **game_kw(a))
     s["wall_s"] = time.time() - t0
     print(fmt(f"{a.blue} vs {a.red}", s), f"| {s['wall_s']:.0f} s", flush=True)
     sk = fmt_skills(s)

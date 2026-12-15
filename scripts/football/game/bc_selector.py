@@ -51,7 +51,10 @@ def collect(a, gk, clone, seed, dev, opp_net):
                                    actions=gk["actions"],
                                    physics=GpuPhysicsCfg(num_worlds=a.worlds, device=str(dev), seed=seed,
                                                          walker=gk["walker"], n_per_team=NPT, pitch=gk["pitch"])))
-    layer = O.OptionLayer(env.phys, walker_names=(a.walker,), seed=seed)
+    import dataclasses
+    from mjlab_microduck.football.hier_team import needs_reach_kick
+    km = a.kick_mode or ("reach" if needs_reach_kick(a.teacher) or needs_reach_kick(a.teacher_alt) else "lineup")
+    layer = O.OptionLayer(env.phys, dataclasses.replace(O.SkillCfg(), kick_mode=km), walker_names=(a.walker,), seed=seed)
     env.phys.option_layer = layer
     obs, cobs = env.reset_all()
     env.t.zero_()
@@ -59,11 +62,11 @@ def collect(a, gk, clone, seed, dev, opp_net):
     g = torch.Generator(device=dev)
     g.manual_seed(seed + 7)
     learner = torch.randint(0, 2, (W,), generator=g, device=dev)
-    teacher_h = torch.rand(W, generator=g, device=dev) >= a.p_hier_dribble          # True: full hier teaches
+    teacher_h = torch.rand(W, generator=g, device=dev) >= a.p_teacher               # True: the alt teacher teaches
     opp_t = torch.randint(0, 3 if opp_net is not None else 2, (W,), generator=g, device=dev)
     team_of = torch.tensor([0] * NPT + [1] * NPT, device=dev)
     lm = team_of[None] == learner[:, None]                                           # (W, N) learner robots
-    cfg_hd, cfg_h = hier_cfg("hier-dribble"), hier_cfg("hier")
+    cfg_hd, cfg_t, cfg_alt = hier_cfg("hier-dribble"), hier_cfg(a.teacher), hier_cfg(a.teacher_alt)
     X, Y = [], []
     agree = n_dec = 0.0
     nanw = torch.zeros(W, dtype=torch.bool, device=dev)          # NaN-reset worlds: zeroed obs, not recorded
@@ -71,10 +74,17 @@ def collect(a, gk, clone, seed, dev, opp_net):
         st = env.state()
         sobs, _ = S.selector_obs(obs, None, layer)
         dm = S.decision_mask(layer, env.phys.recovering)
-        hd_a, hd_w = hier_selector_actions(st, env.pitch, layer, cfg_hd)
-        h_a, h_w = hier_selector_actions(st, env.pitch, layer, cfg_h)
-        lab = torch.where(teacher_h[:, None], h_a, hd_a)
-        lab_w = torch.where(teacher_h[:, None], h_w, hd_w)
+        cache = {}
+
+        def acts_of(spec, cfg):           # each distinct spec once per step (hier-dyn keeps per-robot role state)
+            if spec not in cache:
+                cache[spec] = hier_selector_actions(st, env.pitch, layer, cfg)
+            return cache[spec]
+        hd_a, hd_w = acts_of("hier-dribble", cfg_hd)
+        t_a, t_w = acts_of(a.teacher, cfg_t)
+        al_a, al_w = acts_of(a.teacher_alt, cfg_alt) if a.p_teacher < 1.0 else (t_a, t_w)
+        lab = torch.where(teacher_h[:, None], al_a, t_a)
+        lab_w = torch.where(teacher_h[:, None], al_w, t_w)
         # opponents
         sc = torch.cat([scripted_team_t(st, 0, env.pitch), scripted_team_t(st, 1, env.pitch)], 1)
         opp_a, opp_w = sc, sc
@@ -96,7 +106,7 @@ def collect(a, gk, clone, seed, dev, opp_net):
             walk = torch.where(lm, walk, opp_w)
             agree += float(((ca == lab) & dm & lm).sum())
         n_dec += float((dm & lm).sum())
-        rec = dm & (lm | hd_opp) & ~nanw[:, None]
+        rec = dm & (lm | (hd_opp & (a.teacher == "hier-dribble"))) & ~nanw[:, None]
         X.append(sobs[rec])
         Y.append(torch.where(lm, lab, hd_a)[rec])
         obs, cobs, _, _, info = env.step(walk)
@@ -154,7 +164,11 @@ def main():
     ap.add_argument("--random-kickoff-prob", type=float, default=0.5)
     ap.add_argument("--dagger", type=int, default=2)
     ap.add_argument("--epochs", type=int, default=30)
-    ap.add_argument("--p-hier-dribble", type=float, default=0.9)
+    ap.add_argument("--teacher", default="hier-dribble", help="hier_team spec that labels (and drives in round 0)")
+    ap.add_argument("--teacher-alt", default="hier", help="second teacher in 1 - p_teacher of the worlds")
+    ap.add_argument("--p-teacher", type=float, default=0.9)
+    ap.add_argument("--kick-mode", choices=["lineup", "reach"], default=None,
+                    help="option-layer KICK (default: reach if a teacher spec needs it)")
     ap.add_argument("--label-smoothing", type=float, default=0.03,
                     help="keeps a probability floor (~eps/15) on options the teacher never uses (PASS, 3 twists): "
                          "without it PPO sampled PASS 0 times in 540k decisions (14 Dec)")
@@ -193,6 +207,8 @@ def main():
         print(f"  {rep}", flush=True)
         log["rounds"].append(dict(round=r + 1, collect=info, bc=rep, total=len(X), t=time.time() - t0))
     a.walker = gk["walker"]
+    from mjlab_microduck.football.hier_team import needs_reach_kick
+    a.kick_mode = a.kick_mode or ("reach" if needs_reach_kick(a.teacher) or needs_reach_kick(a.teacher_alt) else "lineup")
     ck = make_ckpt(net, None, 0, a, 0.0, a.n_per_team)
     ck["bc"] = log["rounds"][-1]["bc"]
     torch.save(ck, os.path.join(a.out, "model_0.pt"))
