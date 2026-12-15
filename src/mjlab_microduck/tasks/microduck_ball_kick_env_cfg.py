@@ -884,6 +884,34 @@ def make_microduck_ball_kick_reach_env_cfg(play: bool = False) -> ManagerBasedRl
     return cfg
 
 
+# ── BallKickLaunch: BallKickReach with the kick scored at its LAUNCH (card t_cc54e853, Filip 15 Dec) ─────────────────
+# Why (notebook "Forgiving kick" Result, reach@499): reach solved (game touch 94-98%) but the kick over-hits
+# (v* 0.6 -> 1.16 m/s, slope ~0.4) and direction is the old sideways swing (~3.6 deg per cm of ball y, aim gain ~0.46,
+# +9..+15 deg left on game starts). Two reward causes: (1) min(v / v*, 1) paid per step while the ball decelerates
+# -> a kick AT v* falls below it within the window and pays less than an over-hit; under-speed cost 2x the overshoot;
+# (2) the 0.3 gate floor pays 30% for any direction. Filip: "why pay only 1 s, what if slower is better?" -> score
+# the launch itself (ball velocity 0.2 s after the touch): Laplace on |v_fwd - v*| (0.3 m/s) x gate (std 12, floor
+# 0.1), paid from the launch to 1 s after the touch. Overshoot term removed (the score is symmetric). Reach curriculum
+# held at its final stage (warm start from reach@499, trained there; Patch 5 would otherwise restart it at 0.25).
+LAUNCH_PAY_WEIGHT = 50.0       # x <= 1 for 40 steps (0.2 -> 1.0 s after the touch): <= 2000, = reach's kick_pay mass
+LAUNCH_DIR_FLOOR = 0.1
+LAUNCH_SPEED_SCALE = 0.3
+
+
+def make_microduck_ball_kick_launch_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_ball_kick_reach_env_cfg(play=play)
+    r = cfg.rewards
+    del r["kick_pay"], r["kick_overshoot"]
+    r["kick_launch"] = RewardTermCfg(
+        func=microduck_mdp.kick_launch_pay, weight=LAUNCH_PAY_WEIGHT,
+        params={"dir_std_deg": AIM_DIR_STD_DEG, "floor": LAUNCH_DIR_FLOOR, "speed_scale": LAUNCH_SPEED_SCALE,
+                "window_s": KICK_WINDOW_S},
+    )
+    cfg.curriculum.pop("reach", None)
+    cfg.events["kick_reach"].params["reach"] = 1.0
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 def _ball_kick_rl_cfg(kick_foot: str) -> RslRlOnPolicyRunnerCfg:
@@ -950,4 +978,8 @@ MicroduckBallKickAimWalkStartDirGateRlCfg = dataclasses.replace(
 MicroduckBallKickReachRlCfg = dataclasses.replace(
     MicroduckBallKickRlCfg, experiment_name="ball_kick_reach", run_name="ball_kick_reach",
     max_iterations=500, save_interval=50,
+)
+MicroduckBallKickLaunchRlCfg = dataclasses.replace(
+    MicroduckBallKickRlCfg, experiment_name="ball_kick_launch", run_name="ball_kick_launch",
+    max_iterations=300, save_interval=50,
 )

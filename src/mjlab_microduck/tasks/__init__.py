@@ -52,10 +52,12 @@ from .microduck_ball_kick_env_cfg import (
     make_microduck_ball_kick_aim_env_cfg,
     make_microduck_ball_kick_aim_dirgate_env_cfg,
     make_microduck_ball_kick_reach_env_cfg,
+    make_microduck_ball_kick_launch_env_cfg,
     MicroduckBallKickAimRlCfg,
     MicroduckBallKickAimWalkStartRlCfg,
     MicroduckBallKickAimWalkStartDirGateRlCfg,
     MicroduckBallKickReachRlCfg,
+    MicroduckBallKickLaunchRlCfg,
     MicroduckBallKickRlCfg,
     MicroduckBallKickSeeRlCfg,
     MicroduckBallKickLeftRlCfg,
@@ -272,6 +274,14 @@ register_mjlab_task(
     env_cfg=make_microduck_ball_kick_reach_env_cfg(),
     play_env_cfg=make_microduck_ball_kick_reach_env_cfg(play=True),
     rl_cfg=MicroduckBallKickReachRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+# Launch: BallKickReach with the kick scored at its launch (speed vs v* + direction, gate floor 0.1) (card t_cc54e853).
+register_mjlab_task(
+    task_id="Mjlab-BallKickLaunch-Flat-MicroDuck",
+    env_cfg=make_microduck_ball_kick_launch_env_cfg(),
+    play_env_cfg=make_microduck_ball_kick_launch_env_cfg(play=True),
+    rl_cfg=MicroduckBallKickLaunchRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

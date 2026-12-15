@@ -148,3 +148,63 @@ def test_ball_estimate_live_then_frozen_at_touch():
     for vs in VSTAR_RANGE:
         kr.vstar[:] = vs
         assert abs(mdp.kick_reach_cmd_obs(env)[0, 2].item()) <= 0.0101
+
+
+# ------------------------------------------------------------------------------ BallKickLaunch (card t_cc54e853)
+L = "Mjlab-BallKickLaunch-Flat-MicroDuck"
+
+
+def test_launch_cfg_differs_from_reach_only_in_kick_pay():
+    from mjlab_microduck.tasks.microduck_ball_kick_env_cfg import LAUNCH_DIR_FLOOR, LAUNCH_SPEED_SCALE
+    for play in (False, True):
+        r, l = load_env_cfg(R, play=play), load_env_cfg(L, play=play)
+        tr, tl = _terms(r), _terms(l)
+        assert set(tr) - set(tl) == {"kick_pay", "kick_overshoot"} and set(tl) - set(tr) == {"kick_launch"}
+        for k in set(tr) & set(tl):
+            assert tr[k] == tl[k], k
+        f, w, p = tl["kick_launch"]
+        assert f is mdp.kick_launch_pay and w > 0
+        assert p == {"dir_std_deg": AIM_DIR_STD_DEG, "floor": LAUNCH_DIR_FLOOR, "speed_scale": LAUNCH_SPEED_SCALE,
+                     "window_s": KICK_WINDOW_S} and LAUNCH_DIR_FLOOR < AIM_DIR_FLOOR
+        assert "reach" not in l.curriculum and l.events["kick_reach"].params["reach"] == 1.0   # warm from reach@499
+        assert set(l.curriculum) == set(r.curriculum) - {"reach"}
+        assert list(r.events) == list(l.events)
+    assert load_rl_cfg(L).experiment_name == "ball_kick_launch"
+
+
+def test_launch_pay_scores_the_launch_symmetrically():
+    env, kr = _fake()                                    # v* = 1.0, 0.6, 1.4
+    _step(env, [[1.0, 0.0]] * 3)                         # touch at t = 0.02 (the env computes rewards every step)
+    assert (mdp.kick_launch_pay(env) == 0).all() and kr.touched.all() and not kr.launched.any()
+    steps = round(mdp.KICK_LAUNCH_S / 0.02)
+    for _ in range(steps - 1):
+        _step(env, [[1.0, 0.0]] * 3)
+        assert (mdp.kick_launch_pay(env) == 0).all()
+    _step(env, [[1.0, 0.0]] * 3)                         # launch latched at 1.0 m/s along the aim
+    exp = torch.exp(-(torch.tensor([1.0, 0.6, 1.4]) - 1.0).abs() / 0.3)
+    assert torch.allclose(mdp.kick_launch_pay(env, floor=0.1, speed_scale=0.3), exp, atol=1e-5)
+    assert kr.launched.all()
+    # 0.4 over v* (0.6 row) costs exactly as much as 0.4 under (1.4 row): symmetric
+    pay = mdp.kick_launch_pay(env, floor=0.1, speed_scale=0.3)
+    assert torch.isclose(pay[1], pay[2])
+    # later ball deceleration changes nothing: the launch is latched
+    for _ in range(5):
+        _step(env, [[0.3, 0.0]] * 3)
+        mdp.kick_launch_pay(env)
+    assert torch.allclose(mdp.kick_launch_pay(env, floor=0.1, speed_scale=0.3), exp, atol=1e-5)
+    # window end (1 s after the touch) -> 0
+    while env.episode_length_buf[0] * 0.02 - kr.t_touch[0] <= KICK_WINDOW_S:
+        _step(env, [[0.3, 0.0]] * 3)
+        mdp.kick_launch_pay(env)
+    assert (mdp.kick_launch_pay(env) == 0).all()
+
+
+def test_launch_direction_gate_floor():
+    env, kr = _fake()
+    _step(env, [[0.0, 1.0]] * 3)                         # struck straight LEFT (90 deg off the aim)
+    mdp.kick_launch_pay(env)
+    for _ in range(round(mdp.KICK_LAUNCH_S / 0.02)):
+        _step(env, [[0.0, 1.0]] * 3)
+        mdp.kick_launch_pay(env)
+    pay = mdp.kick_launch_pay(env, floor=0.1, speed_scale=0.3)
+    assert torch.allclose(pay, 0.1 * torch.exp(-kr.vstar / 0.3), atol=1e-5)   # v_fwd = 0, floor only

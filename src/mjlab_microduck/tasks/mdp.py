@@ -6733,6 +6733,9 @@ def ball_forward_velocity_aimed(
 KICK_REACH_SPOT = (0.105, -0.042)   # kick B's nominal ball spot (robot yaw frame, m): the obs reference
 
 
+KICK_LAUNCH_S = 0.2   # launch = ball velocity this long after the touch (BallKickLaunch, card t_cc54e853)
+
+
 def _kick_reach_buffers(env: ManagerBasedRlEnv):
     kr = env.__dict__.get("_kr")
     if kr is None:
@@ -6742,7 +6745,9 @@ def _kick_reach_buffers(env: ManagerBasedRlEnv):
             touched=torch.zeros(n, dtype=torch.bool, device=d), t_touch=torch.zeros(n, device=d),
             vstar=torch.ones(n, device=d), prev_v=torch.zeros(n, 2, device=d),
             bias=torch.zeros(n, 4, device=d), hold=torch.zeros(n, 4, device=d), held0=torch.zeros(n, 4, device=d),
-            noise_std=torch.zeros(4, device=d), touch_dv=0.15, step=-1)
+            noise_std=torch.zeros(4, device=d), touch_dv=0.15, step=-1,
+            launched=torch.zeros(n, dtype=torch.bool, device=d), v_launch=torch.zeros(n, 2, device=d),
+            launch_s=KICK_LAUNCH_S)
         env._kr = kr
     return kr
 
@@ -6776,6 +6781,10 @@ def _kick_reach_update(env: ManagerBasedRlEnv, asset_name: str = "ball"):
     kr.t_touch = torch.where(new, t_now, kr.t_touch)
     kr.touched |= jump
     kr.prev_v = v
+    # launch: the ball's velocity launch_s after the touch (contact over, the kick's outcome), latched once
+    lt = kr.touched & ~kr.launched & (t_now - kr.t_touch >= kr.launch_s - 1e-6)
+    kr.v_launch = torch.where(lt[:, None], v, kr.v_launch)
+    kr.launched |= lt
     live = torch.nan_to_num(_kick_reach_ball_yaw(env, asset_name=asset_name)) + kr.bias + \
         torch.randn(env.num_envs, 4, device=env.device) * kr.noise_std
     kr.hold = torch.where(kr.touched[:, None], kr.hold, live)
@@ -6897,6 +6906,8 @@ def reset_kick_reach(
     kr.touch_dv = touch_dv
     kr.noise_std = torch.as_tensor(est_noise_std, device=dev, dtype=torch.float)
     kr.touched[ids] = False
+    kr.launched[ids] = False
+    kr.v_launch[ids] = 0.0
     kr.t_touch[ids] = 0.0
     kr.prev_v[ids] = vw
     kr.bias[ids] = torch.randn(n, 4, device=dev) * torch.as_tensor(est_bias_std, device=dev, dtype=torch.float)
@@ -6944,6 +6955,27 @@ def kick_reach_pay(env: ManagerBasedRlEnv, asset_name: str = "ball", dir_std_deg
     gate = floor + (1.0 - floor) * torch.exp(-(torch.atan2(lat, fwd) / math.radians(dir_std_deg)) ** 2)
     on = kr.touched & (env.episode_length_buf.float() * env.step_dt - kr.t_touch <= window_s)
     return torch.where(on, (fwd.clamp(min=0.0) / kr.vstar).clamp(max=1.0) * gate, 0.0)
+
+
+def kick_launch_pay(env: ManagerBasedRlEnv, asset_name: str = "ball", dir_std_deg: float = 12.0, floor: float = 0.1,
+                    speed_scale: float = 0.3, window_s: float = 1.0) -> torch.Tensor:
+    """BallKickLaunch kick pay (card t_cc54e853): score the LAUNCH, not the rolling ball. At launch_s after the touch
+    the ball velocity is latched; from then until window_s after the touch pay every step
+        exp(-|v_fwd - v*| / speed_scale) * (floor + (1 - floor) exp(-(e / dir_std)^2)),  e = launch dir vs the aim.
+    Why (BallKickReach result): min(v / v*, 1) paid per step while the ball decelerates made a kick AT v* pay less
+    than an over-hit (and under-speed cost twice the overshoot), so v* 0.6 -> 1.16 m/s; the 0.3 gate floor paid 30%
+    for any direction. Laplace (not Gaussian) on the speed keeps a gradient from far off (1.16 vs 0.6 -> 0.15).
+    Bounded (one launch, (window_s - launch_s) / dt steps); after the launch nothing the robot does changes it.
+    Positive -> positive weight."""
+    kr = _kick_reach_update(env, asset_name)
+    kd = _ball_kick_dir(env)
+    v = kr.v_launch
+    fwd = (v * kd).sum(dim=1)
+    lat = v[:, 1] * kd[:, 0] - v[:, 0] * kd[:, 1]
+    gate = floor + (1.0 - floor) * torch.exp(-(torch.atan2(lat, fwd) / math.radians(dir_std_deg)) ** 2)
+    score = torch.exp(-(fwd - kr.vstar).abs() / speed_scale) * gate
+    on = kr.launched & (env.episode_length_buf.float() * env.step_dt - kr.t_touch <= window_s)
+    return torch.where(on, score, 0.0)
 
 
 def kick_reach_overshoot(env: ManagerBasedRlEnv, asset_name: str = "ball", window_s: float = 1.0,
