@@ -57,7 +57,8 @@ TWIST, HEAD = slice(48, 51), slice(51, 55)
 STAT_KEYS = ("kick_requests", "kicks", "kicks_launched", "kicks_on_target", "kick_dir_err_sum",
              "kick_dir_err_sq", "kick_dir_within_10", "kick_speed_sum", "lineup_s_sum", "lineup_timeouts", "ball_gone",
              "fell_in_kick", "gate_refused", "interrupted", "dribble_starts", "dribble_steps", "dribble_lost",
-             "fell_in_dribble")
+             "fell_in_dribble", "kick_touches", "kick_no_touch", "kick_vstar_sum", "kick_launch_v_sum",
+             "kick_launch_n", "kick_from_spot", "kick_kick_s_sum")
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,31 @@ class SkillCfg:
     ball_gone_m: float = 0.6
     launch_m: float = 0.25                # the kick "launched" the ball once it is this far from its start
     on_target_halfwidth: float = 0.3      # on target: the launch line passes within this of the target point
+    # ---- reach kick (kick_mode "reach", 15 Dec): BallKickLaunch@200, kicks from where the ball is
+    kick_mode: str = "lineup"             # "lineup" = kick B + scripted line-up (the 12 Dec game); "reach"
+    kick2: str = "ckpts/kick-launch-from-reach499-s1/model_200.pt"
+    # zone (ball centre from the trunk root, robot yaw frame, m) the kick starts from without an approach: the trained
+    # box REACH_BOX x 0.07-0.28 / |y| 0.12, cut at x 0.25 (kick_reach_exam: touch >= 94% up to x 0.245)
+    kick2_zone: tuple = (0.06, 0.25, -0.12, 0.12)
+    # launch direction vs the trunk (deg) = off + gain * aim_in (deg) + per_cm * (ball y - spot y) cm, fitted on
+    # launch@200's kick_reach_exam stand rows, seeds 0+1 (logs/diag/fit_kick2_map.py: rms resid 3.0 deg)
+    kick2_off_deg: float = 3.2
+    kick2_gain: float = 0.458
+    kick2_per_cm: float = 3.86
+    kick2_aim_max_deg: float = 30.0       # the trained aim range
+    kick2_ok_deg: float = 8.0             # start from where the ball is if the map's residual (after the clip) <= this
+    kick2_ball_max: float = 0.35          # m/s, trained rolling balls
+    kick2_vstar: tuple = (0.6, 1.4)       # trained target launch speeds; shots at the goal use the max
+    # pass: v* from the distance by the game's measured ball travel (skill_check kick2-clean, seed 0, open floor:
+    # v* 0.6 / 1.0 / 1.4 -> launch 0.81 / 1.07 / 1.23 m/s -> travel 1.73 / 2.47 / 2.96 m), linear in between, clipped
+    kick2_travel: tuple = ((0.6, 1.73), (1.0, 2.47), (1.4, 2.96))
+    kick2_handback_s: float = 0.5         # hand back this long after the touch once upright (exam: ready ~0.45 s)
+    kick2_notouch_s: float = 1.5          # no touch by then: give up (exam: touch <= 0.83 s on its far rows)
+    kick2_recover_s: float = 0.1
+    kick2_touch_dv: float = 0.15          # m/s ball velocity jump in one 50 Hz step = the touch (the task's latch)
+    kick2_est_bias: tuple = (0.01, 0.01, 0.02, 0.02)    # ball estimate noise as trained (per kick / per step)
+    kick2_est_noise: tuple = (0.003, 0.003, 0.03, 0.03)
+    kick2_approach_spot: tuple = (0.105, -0.042)        # approach puts the ball here, facing aim - off
 
 
 def _wrap(a):
@@ -164,6 +190,17 @@ class OptionLayer:
             self.getup_pols.append(gcache.get(s.getup))
         self.dribble = walkers.load_policy(cfg.dribble).to(dev)
         self.kick = walkers.load_policy(cfg.kick).to(dev)
+        self.reach = cfg.kick_mode == "reach"
+        assert cfg.kick_mode in ("lineup", "reach"), cfg.kick_mode
+        if self.reach:
+            self.kick2 = walkers.load_policy(cfg.kick2).to(dev)
+            self.k2_touched = torch.zeros(W, R, dtype=torch.bool, device=dev)
+            self.k2_t_touch = torch.zeros(W, R, device=dev)
+            self.k2_hold = torch.zeros(W, R, 4, device=dev)       # ball estimate (x - spot, y - spot, vx, vy) yaw frame
+            self.k2_bias = torch.zeros(W, R, 4, device=dev)
+            self.k2_vstar = torch.ones(W, R, device=dev)
+            self.k2_launch_done = torch.zeros(W, R, dtype=torch.bool, device=dev)
+            self.k2_prev_bv = torch.zeros(W, 2, device=dev)
         self.walker_of = (torch.zeros(W, R, dtype=torch.long, device=dev) if walker_of is None
                           else walker_of.to(dev).long())
         self.gen = torch.Generator(device=dev)       # own stream: the physics' RNG use stays unchanged
@@ -239,35 +276,9 @@ class OptionLayer:
         return out
 
     # ---------------------------------------------------------------- 50 Hz
-    def _robot_state(self, ph):
-        pos = ph.qpos[:, ph.fq[:, None] + torch.arange(2, device=self.dev)]
-        yaw = _yaw_of(ph.qpos, ph.fq, self.dev)
-        b = ph.ball_xy()
-        bv = ph.qvel[:, ph.ball_v:ph.ball_v + 2]
-        return pos, yaw, b, bv
-
-    def act(self, ph, obs):
-        c = self.cfg
-        dt = 0.02
-        pos, yaw, b, bv = self._robot_state(ph)
-        bb = b[:, None].expand(-1, self.R, -1)
-        up = -obs[..., 5]
-        tilt = torch.rad2deg(torch.acos(up.clamp(-1, 1)))
-        fallen = up < FALL_UP_Z
-        rel_w = bb - pos
-        cy, sy_ = torch.cos(yaw), torch.sin(yaw)
-        bx = cy * rel_w[..., 0] + sy_ * rel_w[..., 1]                      # ball in the robot yaw frame
-        by = -sy_ * rel_w[..., 0] + cy * rel_w[..., 1]
-        bdist = torch.linalg.norm(rel_w, dim=-1)
-        tgt_d = self.target - bb
-        aim = torch.atan2(tgt_d[..., 1], tgt_d[..., 0])                      # world direction ball -> target
-        ex, ey = bx - c.kick_spot[0], by - c.kick_spot[1]
-        yaw_err = _wrap(aim - yaw)
-        S = self.stats_t
-        ph_ = self.phase
-        t = self.t_phase + dt
-        new = ph_.clone()
-
+    def _lineup_transitions(self, ph, ph_, t, new, ex, ey, bdist, aim, yaw_err, bb, tilt, fallen):
+        """kick_mode 'lineup' (kick B, 12 Dec game): LINEUP -> SETTLE -> gate -> KICK -> RECOVER."""
+        c, S = self.cfg, self.stats_t
         # -- line-up / settle: aborts
         in_lu = (ph_ == PH_LINEUP) | (ph_ == PH_SETTLE)
         gone = in_lu & (bdist > c.ball_gone_m)
@@ -304,6 +315,122 @@ class OptionLayer:
         S["fell_in_kick"] += ((ph_ == PH_KICK) & fallen).float()
         new = torch.where(kend, PH_RECOVER, new)
         new = torch.where((ph_ == PH_RECOVER) & ((t > c.recover_s) | fallen), PH_WALK, new)
+        return new
+
+    def _vstar_for(self, bb):
+        """Target launch speed per robot: a shot (target = a goal centre) at the max, a pass from the distance."""
+        c = self.cfg
+        L2 = self.pitch.L2
+        tg = self.target
+        at_goal = ((tg[..., 1].abs() < 1e-3) & ((tg[..., 0].abs() - L2).abs() < 1e-3))
+        d = torch.linalg.norm(tg - bb, dim=-1)
+        (v0, d0), (v1, d1), (v2, d2) = c.kick2_travel
+        v = torch.where(d < d1, v0 + (d - d0) / (d1 - d0) * (v1 - v0), v1 + (d - d1) / (d2 - d1) * (v2 - v1))
+        v = v.clamp(c.kick2_vstar[0], c.kick2_vstar[1])
+        return torch.where(at_goal, c.kick2_vstar[1], v)
+
+    def kick2_plan(self, bx, by, yaw_err):
+        """Aim input (deg, clipped) and the predicted residual direction error (deg) of a reach kick started now:
+        launch dir vs the trunk ~ off + gain * aim + per_cm * (ball y - spot y) cm (SkillCfg, fitted on the exam)."""
+        c = self.cfg
+        D = torch.rad2deg(yaw_err)
+        nat = c.kick2_off_deg + c.kick2_per_cm * (by - c.kick2_approach_spot[1]) * 100.0
+        a = ((D - nat) / c.kick2_gain).clamp(-c.kick2_aim_max_deg, c.kick2_aim_max_deg)
+        return a, D - (nat + c.kick2_gain * a)
+
+    def _reach_transitions(self, ph, ph_, t, new, bx, by, bdist, aim, yaw_err, bb, bv, tilt, fallen):
+        """kick_mode 'reach': LINEUP = a short approach, left as soon as the ball is in the kick zone with a reachable
+        aim (kick2_plan residual <= kick2_ok_deg) and slow enough; KICK = the reach kick (live ball estimate until the
+        touch, then frozen, as trained); hand back kick2_handback_s after the touch once upright."""
+        c, S = self.cfg, self.stats_t
+        ap = ph_ == PH_LINEUP
+        gone = ap & (bdist > c.ball_gone_m)
+        fell = ap & (ph.recovering | fallen)
+        tout = ap & (t > c.lineup_timeout_s) & ~gone & ~fell
+        S["ball_gone"] += gone.float()
+        S["fell_in_kick"] += fell.float()
+        S["lineup_timeouts"] += tout.float()
+        new = torch.where(gone | fell | tout, PH_WALK, new)
+        zx0, zx1, zy0, zy1 = c.kick2_zone
+        inz = (bx >= zx0) & (bx <= zx1) & (by >= zy0) & (by <= zy1)
+        bspd = torch.linalg.norm(bv, dim=-1)[:, None]
+        a_deg, resid = self.kick2_plan(bx, by, yaw_err)
+        go = ap & ~(gone | fell | tout) & inz & (bspd <= c.kick2_ball_max) & (resid.abs() <= c.kick2_ok_deg)
+        self.aim_in = torch.where(go, torch.deg2rad(a_deg), self.aim_in)
+        self.kick_from = torch.where(go[..., None], bb, self.kick_from)
+        self.kick_aim = torch.where(go, aim, self.kick_aim)
+        self.launched = torch.where(go, False, self.launched)
+        self.peak_speed = torch.where(go, 0.0, self.peak_speed)
+        vs = self._vstar_for(bb)
+        self.k2_vstar = torch.where(go, vs, self.k2_vstar)
+        self.k2_touched = torch.where(go, False, self.k2_touched)
+        self.k2_launch_done = torch.where(go, False, self.k2_launch_done)
+        bias = torch.randn(self.W, self.R, 4, generator=self.gen, device=self.dev) * \
+            torch.tensor(c.kick2_est_bias, device=self.dev)
+        self.k2_bias = torch.where(go[..., None], bias, self.k2_bias)
+        S["kicks"] += go.float()
+        S["lineup_s_sum"] += torch.where(go, self.t_lineup, 0.0)
+        S["kick_from_spot"] += (go & (self.t_lineup < 0.03)).float()      # started without any approach step
+        S["kick_vstar_sum"] += torch.where(go, vs, 0.0)
+        new = torch.where(go, PH_KICK, new)
+        # -- the kick: touch, launch speed, hand back
+        kk = ph_ == PH_KICK
+        jump = torch.linalg.norm(bv - self.k2_prev_bv, dim=-1)[:, None] > c.kick2_touch_dv
+        newt = kk & ~self.k2_touched & jump & (bdist < 0.4)
+        self.k2_touched |= newt
+        self.k2_t_touch = torch.where(newt, t, self.k2_t_touch)
+        S["kick_touches"] += newt.float()
+        since = t - self.k2_t_touch
+        lt = kk & self.k2_touched & ~self.k2_launch_done & (since >= 0.2 - 1e-6)
+        ka = torch.stack([torch.cos(self.kick_aim), torch.sin(self.kick_aim)], -1)
+        fwd = (bv[:, None] * ka).sum(-1)
+        S["kick_launch_v_sum"] += torch.where(lt, fwd, 0.0)
+        S["kick_launch_n"] += lt.float()
+        self.k2_launch_done |= lt
+        notouch = kk & ~self.k2_touched & (t > c.kick2_notouch_s)
+        kend = kk & ((self.k2_touched & (since >= c.kick2_handback_s) & (tilt < c.upright_deg)) | fallen | notouch
+                     | (t > c.kick_max_s))
+        S["kick_no_touch"] += notouch.float()
+        S["fell_in_kick"] += (kk & fallen).float()
+        S["kick_kick_s_sum"] += torch.where(kend, t, 0.0)
+        new = torch.where(kend, PH_RECOVER, new)
+        new = torch.where((ph_ == PH_RECOVER) & ((t > c.kick2_recover_s) | fallen), PH_WALK, new)
+        self.k2_prev_bv = bv.clone()
+        return new
+
+    def _robot_state(self, ph):
+        pos = ph.qpos[:, ph.fq[:, None] + torch.arange(2, device=self.dev)]
+        yaw = _yaw_of(ph.qpos, ph.fq, self.dev)
+        b = ph.ball_xy()
+        bv = ph.qvel[:, ph.ball_v:ph.ball_v + 2]
+        return pos, yaw, b, bv
+
+    def act(self, ph, obs):
+        c = self.cfg
+        dt = 0.02
+        pos, yaw, b, bv = self._robot_state(ph)
+        bb = b[:, None].expand(-1, self.R, -1)
+        up = -obs[..., 5]
+        tilt = torch.rad2deg(torch.acos(up.clamp(-1, 1)))
+        fallen = up < FALL_UP_Z
+        rel_w = bb - pos
+        cy, sy_ = torch.cos(yaw), torch.sin(yaw)
+        bx = cy * rel_w[..., 0] + sy_ * rel_w[..., 1]                      # ball in the robot yaw frame
+        by = -sy_ * rel_w[..., 0] + cy * rel_w[..., 1]
+        bdist = torch.linalg.norm(rel_w, dim=-1)
+        tgt_d = self.target - bb
+        aim = torch.atan2(tgt_d[..., 1], tgt_d[..., 0])                      # world direction ball -> target
+        ex, ey = bx - c.kick_spot[0], by - c.kick_spot[1]
+        yaw_err = _wrap(aim - yaw)
+        S = self.stats_t
+        ph_ = self.phase
+        t = self.t_phase + dt
+        new = ph_.clone()
+
+        if self.reach:
+            new = self._reach_transitions(ph, ph_, t, new, bx, by, bdist, aim, yaw_err, bb, bv, tilt, fallen)
+        else:
+            new = self._lineup_transitions(ph, ph_, t, new, ex, ey, bdist, aim, yaw_err, bb, tilt, fallen)
         # -- launch tracking (kick + recover)
         track = ((ph_ == PH_KICK) | (ph_ == PH_RECOVER)) & ~self.launched
         bspd = torch.linalg.norm(bv, dim=-1)[:, None].expand(-1, self.R)
@@ -351,7 +478,11 @@ class OptionLayer:
         cmd[..., :3] = ph.twist                                              # WALK: the HL twist
         lu = P == PH_LINEUP
         if lu.any():
-            cmd[..., :3] = torch.where(lu[..., None], lineup_twist(pos, yaw, bb, aim, c.kick_spot), cmd[..., :3])
+            if self.reach:      # approach: ball on the spot, facing the aim minus the kick's natural offset
+                ltw = lineup_twist(pos, yaw, bb, aim - math.radians(c.kick2_off_deg), c.kick2_approach_spot)
+            else:
+                ltw = lineup_twist(pos, yaw, bb, aim, c.kick_spot)
+            cmd[..., :3] = torch.where(lu[..., None], ltw, cmd[..., :3])
         still = (P == PH_SETTLE) | (P == PH_RECOVER)
         cmd[..., :3] = torch.where(still[..., None], 0.0, cmd[..., :3])
         o[..., CMD] = cmd
@@ -375,7 +506,22 @@ class OptionLayer:
             od[..., CMD] = dcmd
             a = torch.where(dr[..., None], self.dribble(od), a)
         kk = P == PH_KICK
-        if kk.any():
+        if kk.any() and self.reach:      # reach kick: BallKickReach's command block (mdp.kick_reach_*_obs)
+            bvx = cy * bv[:, None, 0] + sy_ * bv[:, None, 1]                 # ball velocity, robot yaw frame
+            bvy = -sy_ * bv[:, None, 0] + cy * bv[:, None, 1]
+            live = torch.stack([bx - c.kick2_approach_spot[0], by - c.kick2_approach_spot[1], bvx, bvy], -1)
+            live = live + self.k2_bias + torch.randn(self.W, self.R, 4, generator=self.gen, device=self.dev) * \
+                torch.tensor(c.kick2_est_noise, device=self.dev)
+            self.k2_hold = torch.where((kk & ~self.k2_touched)[..., None], live, self.k2_hold)
+            ok_ = obs.clone()
+            kcmd = torch.zeros(self.W, self.R, 13, device=self.dev)
+            kcmd[..., 3:5] = self.k2_hold[..., :2] * 0.25                    # head slot x SEE_OBS_SCALE
+            kcmd[..., 5] = self.aim_in * 0.2 * 0.25                          # aim x AIM_GAIN x SEE_OBS_SCALE
+            kcmd[..., 7:9] = self.k2_hold[..., 2:4] * 0.033                  # body slot: ball velocity, v*
+            kcmd[..., 9] = (self.k2_vstar - 1.0) * 0.025
+            ok_[..., CMD] = kcmd
+            a = torch.where(kk[..., None], self.kick2(ok_), a)
+        elif kk.any():
             ok_ = obs.clone()
             kcmd = torch.zeros(self.W, self.R, 13, device=self.dev)
             kcmd[..., 3:5] = self.kick_est * c.kick_obs_scale

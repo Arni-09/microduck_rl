@@ -142,10 +142,15 @@ def selector_to_options(a, st, team, pitch=F.DEFAULT_PITCH):
     return walk.long(), opt.long(), tgt
 
 
-def hier_to_selector(acts, opts):
-    """Scripted hierarchical team output (hier_team_t: walk acts, options) -> selector actions.
-    Exact: hier's DRIBBLE target and KICK target are the selector's A_DRIBBLE / A_KICK_GOAL rules."""
-    return torch.where(opts == O.OPT_DRIBBLE, A_DRIBBLE, torch.where(opts == O.OPT_KICK, A_KICK_GOAL, acts)).long()
+def hier_to_selector(acts, opts, tgts=None, team=0, pitch=F.DEFAULT_PITCH):
+    """Scripted hierarchical team output (hier_team_t: walk acts, options, WORLD targets) -> selector actions.
+    Exact: hier's DRIBBLE target and shot target are the selector's A_DRIBBLE / A_KICK_GOAL rules; a KICK whose target
+    is not the opponent goal centre is a pass (hier-*-pass passes to the 2v2 teammate = pass_target_t's choice)."""
+    kick = A_KICK_GOAL
+    if tgts is not None:
+        goal = torch.tensor([pitch.L2 if team == 0 else -pitch.L2, 0.0], device=tgts.device)
+        kick = torch.where(torch.linalg.norm(tgts - goal, dim=-1) < 1e-3, A_KICK_GOAL, A_PASS)
+    return torch.where(opts == O.OPT_DRIBBLE, A_DRIBBLE, torch.where(opts == O.OPT_KICK, kick, acts)).long()
 
 
 def apply_actions(layer, act, st, pitch, decide=None):

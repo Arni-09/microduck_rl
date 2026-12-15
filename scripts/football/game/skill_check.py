@@ -5,6 +5,7 @@ single-robot exam says? (card t_c147b485, step 2)
   uv run scripts/football/game/skill_check.py kick-clean   [--reps 16] [--seed 0] [--offset 0 --gain 1]
   uv run scripts/football/game/skill_check.py kick-lineup  [--reps 256]
   uv run scripts/football/game/skill_check.py dribble      [--reps 16]
+  uv run scripts/football/game/skill_check.py kick2-clean  [--reps 16] [--kick2 <ckpt>] [--json f]   (reach kick)
 
 Game engine (football/gpu_physics.py + options.py): production model, mouth closed (-5 deg),
 plastic gears, BAM + 15-30 ms command delay, ball mu_roll 0.002 (condim 6), open floor
@@ -194,6 +195,86 @@ def kick_lineup(a, cfg):
           f"peak ball speed {float(S['kick_speed_sum'].sum() / n.clamp(min=1)):.2f} m/s")
 
 
+def kick2_clean(a, cfg):
+    """kick_reach_exam's stand rows in the game engine: robot standing 0.5 s on the walker, ball placed (+ velocity),
+    then the option layer's reach KICK forced on with the row's aim input and v* (no approach). Per row: touch, time
+    to touch, launch direction vs the aim (ball velocity 0.2 s after the touch, as the exam's launch columns), launch
+    speed along the aim, ball travel after 5 s (game ball: rolling friction, open floor), falls, hand-back time."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("kre", os.path.join(os.path.dirname(__file__), "..", "kick_reach_exam.py"))
+    src = open(spec.origin).read()
+    ns = {}
+    exec(src[src.index("STAND_ROWS = ["):src.index("GAME_ROWS")], {}, ns)      # the exam's rows, verbatim
+    rows = ns["STAND_ROWS"]
+    W = len(rows) * a.reps
+    ph, lay = make(W, a.seed, a.walker, cfg)
+    dev = ph.device
+    R = lambda i: torch.tensor([r[i] for r in rows], device=dev, dtype=torch.float).repeat_interleave(a.reps, 0)
+    bpos, bvel, aim, vstar = R(1), R(2), torch.deg2rad(R(3)), R(4)
+    ids = torch.arange(W, device=dev)
+    ph.reset(ids, players=torch.zeros(W, 1, 3, device=dev), ball=torch.full((W, 2), 5.0, device=dev))
+    for _ in range(25):
+        ph.ll_step()
+    p, yaw = robot_pose(ph)
+    c, s = torch.cos(yaw), torch.sin(yaw)
+    b0 = p + torch.stack([c * bpos[:, 0] - s * bpos[:, 1], s * bpos[:, 0] + c * bpos[:, 1]], 1)
+    place_ball(ph, b0)
+    ph.qvel[:, ph.ball_v:ph.ball_v + 2] = torch.stack([c * bvel[:, 0] - s * bvel[:, 1], s * bvel[:, 0] + c * bvel[:, 1]], 1)
+    lay.phase[:] = O.PH_KICK
+    lay.t_phase[:] = 0.0
+    lay.aim_in[:, 0] = aim
+    lay.k2_vstar[:, 0] = vstar
+    lay.k2_touched[:] = False
+    lay.k2_launch_done[:] = False
+    lay.k2_bias[:, 0] = torch.randn(W, 4, device=dev) * torch.tensor(cfg.kick2_est_bias, device=dev)
+    lay.k2_prev_bv[:] = ph.qvel[:, ph.ball_v:ph.ball_v + 2]
+    lay.kick_from[:, 0] = b0
+    lay.kick_aim[:, 0] = yaw + aim
+    lay.launched[:] = False
+    ka = torch.stack([torch.cos(yaw + aim), torch.sin(yaw + aim)], 1)
+    fell = torch.zeros(W, dtype=torch.bool, device=dev)
+    t_touch = torch.full((W,), float("nan"), device=dev)
+    l_dir = torch.full((W,), float("nan"), device=dev)
+    l_v = torch.full((W,), float("nan"), device=dev)
+    t_back = torch.full((W,), float("nan"), device=dev)
+    for k in range(250):
+        ph.ll_step()
+        t = (k + 1) * 0.02
+        fell |= tilt_deg(ph) > 60
+        tc = lay.k2_touched[:, 0]
+        t_touch = torch.where(torch.isnan(t_touch) & tc, lay.k2_t_touch[:, 0], t_touch)
+        bv = ph.qvel[:, ph.ball_v:ph.ball_v + 2]
+        nl = tc & torch.isnan(l_dir) & (t >= t_touch + 0.2 - 1e-6)
+        ang = torch.rad2deg(torch.atan2(ka[:, 0] * bv[:, 1] - ka[:, 1] * bv[:, 0], (ka * bv).sum(1)))
+        l_dir = torch.where(nl, ang, l_dir)
+        l_v = torch.where(nl, (ka * bv).sum(1), l_v)
+        back = torch.isnan(t_back) & (lay.phase[:, 0] != O.PH_KICK)
+        t_back = torch.where(back, torch.tensor(t, device=dev), t_back)
+        lay.phase[:] = torch.where(lay.phase == O.PH_RECOVER, O.PH_WALK, lay.phase)
+    travel = torch.linalg.norm(ph.ball_xy() - b0, dim=-1)
+    print(f"kick2-clean  {cfg.kick2}  walker {a.walker}  {a.reps}/row seed {a.seed}  (exam rows, forced KICK, no approach)")
+    print(f"{'row':30s} {'touch':>6} {'t_touch':>7} {'launch dir vs aim':>18} {'launch v':>8} {'v*':>4} "
+          f"{'travel m':>8} {'back s':>6} {'falls':>5}")
+    out = []
+    for i, r in enumerate(rows):
+        sl = slice(i * a.reps, (i + 1) * a.reps)
+        ok = ~torch.isnan(l_dir[sl])
+        d = l_dir[sl][ok]
+        row = dict(row=r[0], touched=float((~torch.isnan(t_touch[sl])).float().mean()),
+                   t_touch=float(t_touch[sl][~torch.isnan(t_touch[sl])].mean()) if (~torch.isnan(t_touch[sl])).any() else float("nan"),
+                   launch_dir=float(d.mean()) if len(d) else float("nan"), launch_sd=float(d.std()) if len(d) > 1 else float("nan"),
+                   launch_speed=float(l_v[sl][ok].mean()) if ok.any() else float("nan"), vstar=r[4],
+                   travel=float(travel[sl][ok].mean()) if ok.any() else float("nan"),
+                   back_s=float(t_back[sl][~torch.isnan(t_back[sl])].mean()) if (~torch.isnan(t_back[sl])).any() else float("nan"),
+                   falls=float(fell[sl].float().mean()))
+        out.append(row)
+        print(f"{r[0]:30s} {row['touched']:6.0%} {row['t_touch']:6.2f}s {row['launch_dir']:+8.1f} ± {row['launch_sd']:4.1f} "
+              f"{row['launch_speed']:8.2f} {r[4]:4.1f} {row['travel']:8.2f} {row['back_s']:6.2f} {row['falls']:5.0%}")
+    if a.json:
+        import json
+        json.dump(dict(rows=out, kick2=cfg.kick2, seed=a.seed, reps=a.reps), open(a.json, "w"), indent=1)
+
+
 def dribble(a, cfg):
     rows = DRIB_ROWS
     W = len(rows) * a.reps
@@ -243,7 +324,9 @@ def dribble(a, cfg):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["kick-clean", "kick-lineup", "dribble"])
+    ap.add_argument("mode", choices=["kick-clean", "kick-lineup", "dribble", "kick2-clean"])
+    ap.add_argument("--kick2", default=O.SkillCfg.kick2, help="reach kick ckpt (kick2-clean)")
+    ap.add_argument("--json", default=None)
     ap.add_argument("--reps", type=int, default=16)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--walker", default="avgvx")
@@ -260,5 +343,7 @@ if __name__ == "__main__":
     cfg = dataclasses.replace(O.SkillCfg(), kick=a.kick, kick_dir_offset_deg=a.offset, kick_dir_gain=a.gain,
                               kick_s=a.kick_s, lineup_pos_m=a.lineup_pos, lineup_yaw_deg=a.lineup_yaw,
                               lineup_timeout_s=a.lineup_timeout)
+    if a.mode == "kick2-clean":
+        cfg = dataclasses.replace(cfg, kick_mode="reach", kick2=a.kick2)
     with torch.no_grad():
-        {"kick-clean": kick_clean, "kick-lineup": kick_lineup, "dribble": dribble}[a.mode](a, cfg)
+        {"kick-clean": kick_clean, "kick-lineup": kick_lineup, "dribble": dribble, "kick2-clean": kick2_clean}[a.mode](a, cfg)

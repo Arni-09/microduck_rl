@@ -205,3 +205,32 @@ def test_selector_to_options_codes():
     w, o, tg = S.selector_to_options(a, st, 0)
     assert w.tolist() == [[3, 0, 0]] and o.tolist() == [[O.OPT_WALK, O.OPT_DRIBBLE, O.OPT_KICK]]
     assert torch.equal(tg[0, 0], torch.zeros(2))
+
+
+# ------------------------------------------------------------------ reach kick + pass mapping (15 Dec)
+def test_hier_to_selector_tells_a_pass_from_a_shot():
+    from mjlab_microduck.football import field as F_
+    L2 = F_.DEFAULT_PITCH.L2
+    acts = torch.tensor([[3, 4]])
+    opts = torch.tensor([[O.OPT_KICK, O.OPT_KICK]])
+    for team, gx in ((0, L2), (1, -L2)):
+        tg = torch.tensor([[[gx, 0.0], [0.3, -0.2]]])
+        a = S.hier_to_selector(acts, opts, tg, team)
+        assert a.tolist() == [[S.A_KICK_GOAL, S.A_PASS]]
+    assert S.hier_to_selector(acts, opts).tolist() == [[S.A_KICK_GOAL, S.A_KICK_GOAL]]      # legacy call
+
+
+def test_reach_kick_plan_and_vstar():
+    cfg = O.SkillCfg(kick_mode="reach")
+    lay = SimpleNamespace(cfg=cfg, pitch=F.Pitch(2.4, 1.6, 0.5))
+    # ball on the spot, target straight ahead: aim = -off / gain, residual 0
+    a, r = O.OptionLayer.kick2_plan(lay, torch.tensor([0.105]), torch.tensor([cfg.kick2_approach_spot[1]]),
+                                    torch.tensor([0.0]))
+    assert math.isclose(float(a), -cfg.kick2_off_deg / cfg.kick2_gain, rel_tol=1e-5) and abs(float(r)) < 1e-4
+    # a target 40 deg left from the spot is out of reach: the aim clips at 30 and the residual is reported
+    a, r = O.OptionLayer.kick2_plan(lay, torch.tensor([0.105]), torch.tensor([-0.042]), torch.tensor([math.radians(40)]))
+    assert float(a) == cfg.kick2_aim_max_deg and float(r) > cfg.kick2_ok_deg
+    # v*: shot at the goal centre = max; pass from the travel table, clipped
+    lay.target = torch.tensor([[[1.2, 0.0], [0.0, 0.0], [0.0, 2.47], [0.0, 9.0]]])
+    v = O.OptionLayer._vstar_for(lay, torch.zeros(1, 4, 2))
+    assert torch.allclose(v, torch.tensor([[1.4, 0.6, 1.0, 1.4]]), atol=1e-5)
