@@ -1,6 +1,7 @@
 """Exam for the forgiving kick (BallKickReach, card t_91337096): kick from where the ball is.
 
   EXAM_DEVICE=cuda uv run python scripts/football/kick_reach_exam.py <ckpt.pt> [<ckpt.pt> ...] [--held] [--json f]
+  EXAM_DEVICE=cuda uv run python scripts/football/kick_reach_exam.py <ckpt.pt> ... --offsets [--json f]
 
 Every robot runs one 4.8 s episode of Mjlab-BallKickReach-Flat-MicroDuck (play cfg, pushes off) with a FIXED start per
 row: stand rows start from the standing spawn with the ball at a given offset (robot yaw frame, ball centre from the
@@ -12,6 +13,12 @@ Per row: touched (ball velocity jump > 0.15 m/s within one step = the task's lat
 of the ball (touch -> touch + 1 s, vs the aim), kick speed (max ball speed within 0.5 s of the touch), handback-ready
 time (first time >= 0.3 s after the touch with tilt < 10 deg), falls, crouched at the end.
 EXAM_SEED (default 0) seeds the env and the game-row draw; EXAM_REPS robots per stand row (default 16), 4x per game row.
+  --offsets  (BallKickReposition, card t_d6fe4a7c) runs on Mjlab-BallKickReposition-Flat-MicroDuck (its kick latch:
+           a strike leaving the ball at >= 0.45 m/s; the actor obs are the reach/launch ones, so launch@200 runs as is)
+           and adds 4 game-start rows whose aim is offset from the ball's natural (reflex) direction by 0-10 / 10-20 /
+           20-30 / 30-40 deg (random sign; aim = clip(kick_natural_dir(ball y) + offset, +-60), v* ~ U(0.6, 1.4)).
+           Per bucket: touch, within 10 deg (launch dir vs aim), median |err|, time to launch median / p90, launch
+           speed slope vs v*, falls; then the card's success check. Per-robot rows go into the json.
 """
 import json
 import math
@@ -21,6 +28,8 @@ import sys
 from exam_device import DEV, use_exam_device  # first: EXAM_DEVICE=cuda pins the process to GPU0
 
 TASK = "Mjlab-BallKickReach-Flat-MicroDuck"
+TASK_OFFSETS = "Mjlab-BallKickReposition-Flat-MicroDuck"
+OFFSET_BUCKETS = [(0.0, 10.0), (10.0, 20.0), (20.0, 30.0), (30.0, 40.0)]
 SPOT = (0.105, -0.042)
 STEPS = 240
 #        name                       ball (x, y) m       vel (vx, vy) m/s   aim deg  v* m/s
@@ -46,12 +55,12 @@ GAME_ROWS = [("game starts, aim 0", 0.0), ("game starts, aim to goal (clip ±30)
 READY_TILT = math.radians(10)
 
 
-def build(held, reps, seed):
+def build(held, reps, seed, offsets=False):
     import torch
     from mjlab.tasks.registry import load_env_cfg
     from mjlab_microduck.tasks import mdp
     from episodic_exam import make_env
-    cfg = load_env_cfg(TASK, play=True)
+    cfg = load_env_cfg(TASK_OFFSETS if offsets else TASK, play=True)
     kp = cfg.events["kick_reach"].params
     bank = torch.load(os.path.join(os.path.dirname(__file__), "..", "..", kp["game_bank"]), map_location="cpu")
     gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -75,6 +84,25 @@ def build(held, reps, seed):
         ag = bank["aim_goal"][pick].clamp(-math.radians(30), math.radians(30))
         aim += ([0.0] * gn if a is not None else ag.tolist())
         vstar += [1.0] * gn
+    off_meta = []
+    if offsets:
+        lim = math.radians(kp["aim_max_deg"])
+        for lo, hi in OFFSET_BUCKETS:
+            pick = torch.randint(len(bank["states"]), (gn,), generator=gen, device="cpu")
+            br = bank["ball_rel"][pick]
+            sign = torch.randint(2, (gn,), generator=gen, device="cpu").float() * 2 - 1
+            d = sign * torch.deg2rad(lo + (hi - lo) * torch.rand(gn, generator=gen, device="cpu"))
+            nat = mdp.kick_natural_dir(br[:, 1] - SPOT[1], *kp["natural_dir"])
+            a = (nat + d).clamp(-lim, lim)
+            vs = 0.6 + 0.8 * torch.rand(gn, generator=gen, device="cpu")
+            rows.append((f"game, aim off reflex {lo:.0f}-{hi:.0f} deg", gn))
+            src += [1] * gn
+            row += pick.tolist()
+            ball += br.tolist()
+            vel += bank["ball_vel"][pick].tolist()
+            aim += a.tolist()
+            vstar += vs.tolist()
+            off_meta.append(dict(bucket=(lo, hi), offset=(a - nat).tolist(), nat=nat.tolist(), ball_y=br[:, 1].tolist()))
     kp["fixed"] = dict(robot=torch.tensor(src), row=torch.tensor(row), ball=torch.tensor(ball), vel=torch.tensor(vel),
                        aim=torch.tensor(aim), vstar=torch.tensor(vstar))
     if held:
@@ -82,14 +110,14 @@ def build(held, reps, seed):
         cfg.observations["actor"].terms["body_command"].func = mdp.zero_command_padding
         cfg.observations["actor"].terms["body_command"].params = {"dim": 6}
     env = make_env(cfg, len(src))
-    return env, rows, torch.tensor(vstar)
+    return env, rows, torch.tensor(vstar), off_meta
 
 
-def run(ckpt, held, reps, seed):
+def run(ckpt, held, reps, seed, offsets=False):
     import torch
     from episodic_exam import load_policy
-    env, rows, vstar = build(held, reps, seed)
-    policy = load_policy(env, TASK, ckpt)
+    env, rows, vstar, off_meta = build(held, reps, seed, offsets)
+    policy = load_policy(env, TASK_OFFSETS if offsets else TASK, ckpt)
     u = env.unwrapped
     ball, robot, tm = u.scene["ball"], u.scene["robot"], u.termination_manager
     u.reset(seed=seed)
@@ -164,8 +192,72 @@ def run(ckpt, held, reps, seed):
         print(f"{name:32s} {n:4d} {r['touched']:6.0%} {r['t_touch']:7.2f}s {r['dir_mean']:+8.1f} ± {r['dir_sd']:4.1f}° "
               f"{r['within10']:9.0%} {r['kick_speed']:9.2f} {r['vstar']:4.1f} {r['ready_s']:7.2f}s {r['falls']:6.0%} "
               f"{r['crouched']:6.0%} {r['launch_dir']:+9.1f}° {r['launch_speed']:8.2f}")
+    if off_meta:
+        out.append(_offset_report(rows, off_meta, touched & have_launch, l_ang, l_fwd, t_touch, fell, vstar))
     env.close()
     return out
+
+
+def _slope(x, y):
+    import torch
+    if len(x) < 3:
+        return float("nan")
+    xm, ym = x.mean(), y.mean()
+    return float(((x - xm) * (y - ym)).sum() / ((x - xm) ** 2).sum().clamp(min=1e-9))
+
+
+def _offset_report(rows, off_meta, ok, l_ang, l_fwd, t_touch, fell, vstar):
+    """Bucket table for the --offsets rows (the last len(off_meta) rows) + the card's success check."""
+    import torch
+    from mjlab_microduck.tasks import mdp
+    ok, l_ang, l_fwd, t_touch, fell = ok.cpu(), l_ang.cpu(), l_fwd.cpu(), t_touch.cpu(), fell.cpu()
+    vstar = vstar.cpu()
+    n_off = len(off_meta)
+    i0 = sum(n for _, n in rows[:-n_off])
+    t_l = t_touch + mdp.KICK_LAUNCH_S
+    print(f"\n  aim offset from the reflex (game starts, v* ~ U(0.6, 1.4); launch dir = ball velocity 0.2 s after the strike)\n"
+          f"  {'bucket':>9} {'n':>4} {'touch':>6} {'w10':>5} {'med|err|':>8} {'mean err':>8} {'t_launch med/p90':>17} "
+          f"{'v slope':>7} {'falls':>6}")
+    buckets, per_robot = [], []
+    all_s = []
+    for (name, n), m in zip(rows[-n_off:], off_meta):
+        s = slice(i0, i0 + n)
+        i0 += n
+        k = ok[s]
+        e = l_ang[s][k]
+        tl = t_l[s][k]
+        b = dict(bucket=m["bucket"], n=n, touched=float(k.float().mean()), falls=float(fell[s].float().mean()),
+                 within10=float((e.abs() <= 10).float().mean()) if len(e) else float("nan"),
+                 med_abs_err=float(e.abs().median()) if len(e) else float("nan"),
+                 mean_err=float(e.mean()) if len(e) else float("nan"),
+                 t_launch_med=float(tl.median()) if len(tl) else float("nan"),
+                 t_launch_p90=float(tl.quantile(0.9)) if len(tl) else float("nan"),
+                 speed_slope=_slope(vstar[s][k], l_fwd[s][k]))
+        buckets.append(b)
+        all_s.append(s)
+        print(f"  {b['bucket'][0]:3.0f}-{b['bucket'][1]:2.0f} deg {n:4d} {b['touched']:6.0%} {b['within10']:5.0%} "
+              f"{b['med_abs_err']:7.1f}° {b['mean_err']:+7.1f}° {b['t_launch_med']:7.2f} / {b['t_launch_p90']:4.2f} s "
+              f"{b['speed_slope']:7.2f} {b['falls']:6.0%}")
+        for j in range(n):
+            g = s.start + j
+            per_robot.append(dict(bucket=m["bucket"], offset_deg=math.degrees(m["offset"][j]),
+                                  nat_deg=math.degrees(m["nat"][j]), ball_y=m["ball_y"][j], ok=bool(ok[g]),
+                                  launch_err_deg=float(l_ang[g]), t_launch=float(t_l[g]), vstar=float(vstar[g]),
+                                  launch_v=float(l_fwd[g]), fell=bool(fell[g])))
+    idx = torch.cat([torch.arange(s.start, s.stop, device="cpu") for s in all_s])
+    k = ok[idx]
+    e, tl = l_ang[idx][k], t_l[idx][k]
+    tot = dict(touched=float(k.float().mean()), within10=float((e.abs() <= 10).float().mean()),
+               t_launch_med=float(tl.median()), falls=float(fell[idx].float().mean()),
+               speed_slope=_slope(vstar[idx][k], l_fwd[idx][k]))
+    w2030 = next(b["within10"] for b in buckets if b["bucket"] == (20.0, 30.0))
+    checks = [("within10 all >= 60%", tot["within10"] >= 0.60), ("within10 20-30 >= 40%", w2030 >= 0.40),
+              ("touch >= 90%", tot["touched"] >= 0.90), ("median t_launch <= 1.0 s", tot["t_launch_med"] <= 1.0),
+              ("falls <= 2%", tot["falls"] <= 0.02), ("speed slope >= 0.6", tot["speed_slope"] >= 0.6)]
+    print(f"  {'all':>9} {len(idx):4d} {tot['touched']:6.0%} {tot['within10']:5.0%} {'':8} {'':8} "
+          f"{tot['t_launch_med']:7.2f} s{'':9} {tot['speed_slope']:7.2f} {tot['falls']:6.0%}")
+    print("  success: " + ", ".join(f"{c} {'PASS' if v else 'FAIL'}" for c, v in checks))
+    return dict(row="offsets", buckets=buckets, total=tot, checks={c: bool(v) for c, v in checks}, per_robot=per_robot)
 
 
 if __name__ == "__main__":
@@ -176,13 +268,14 @@ if __name__ == "__main__":
     import mjlab_microduck.tasks  # noqa: F401
     args = sys.argv[1:]
     held = "--held" in args
+    offsets = "--offsets" in args
     js = None
     if "--json" in args:
         js = args[args.index("--json") + 1]
         args = [a for a in args if a not in ("--json", js)]
     ckpts = [a for a in args if not a.startswith("--")]
     seed, reps = int(os.environ.get("EXAM_SEED", 0)), int(os.environ.get("EXAM_REPS", 16))
-    res = {c: run(c, held, reps, seed) for c in ckpts}
+    res = {c: run(c, held, reps, seed, offsets) for c in ckpts}
     if js:
         os.makedirs(os.path.dirname(js) or ".", exist_ok=True)
-        json.dump(dict(held=held, seed=seed, reps=reps, results=res), open(js, "w"), indent=1)
+        json.dump(dict(held=held, offsets=offsets, seed=seed, reps=reps, results=res), open(js, "w"), indent=1)
