@@ -191,3 +191,13 @@ def test_critic_time_slot_and_actor_slot_empty():
                          torch.tensor(1.0 * REPO_CRITIC_TIME_SCALE))
     assert mdp.kick_reach_cmd_obs(env)[0, 3] == 0.0
     assert REPO_DEADLINE_S * REPO_CRITIC_TIME_SCALE <= 0.0101               # ~1 sd of the empty slot's 0.01 divisor
+
+
+def test_option_layer_overrides_for_the_game_check():
+    import pytest
+    from mjlab_microduck.football.options import SkillCfg, skill_cfg_with
+    c = skill_cfg_with(SkillCfg(), "kick2=ckpts/x.pt,kick2_gain=1.0,kick2_min_speed=0.45,kick2_notouch_s=2")
+    assert c.kick2 == "ckpts/x.pt" and c.kick2_gain == 1.0 and c.kick2_min_speed == 0.45 and c.kick2_notouch_s == 2.0
+    assert SkillCfg().kick2_min_speed == 0.0 and skill_cfg_with(SkillCfg(), None) == SkillCfg()   # default game unchanged
+    with pytest.raises(AttributeError):
+        skill_cfg_with(SkillCfg(), "kick2_gian=1")

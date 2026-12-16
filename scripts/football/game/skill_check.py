@@ -339,11 +339,13 @@ if __name__ == "__main__":
     ap.add_argument("--lineup-timeout", type=float, default=O.SkillCfg.lineup_timeout_s)
     ap.add_argument("--start", choices=["any", "behind"], default="any",
                     help="kick-lineup start: 0.3-0.6 m at any bearing/yaw, or 0.2-0.35 m behind the ball (+-30 deg)")
+    ap.add_argument("--skill", default=None, help="SkillCfg overrides 'key=val,...' applied last")
     a = ap.parse_args()
     cfg = dataclasses.replace(O.SkillCfg(), kick=a.kick, kick_dir_offset_deg=a.offset, kick_dir_gain=a.gain,
                               kick_s=a.kick_s, lineup_pos_m=a.lineup_pos, lineup_yaw_deg=a.lineup_yaw,
                               lineup_timeout_s=a.lineup_timeout)
     if a.mode == "kick2-clean":
         cfg = dataclasses.replace(cfg, kick_mode="reach", kick2=a.kick2)
+    cfg = O.skill_cfg_with(cfg, a.skill)
     with torch.no_grad():
         {"kick-clean": kick_clean, "kick-lineup": kick_lineup, "dribble": dribble, "kick2-clean": kick2_clean}[a.mode](a, cfg)

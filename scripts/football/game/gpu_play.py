@@ -357,6 +357,7 @@ if __name__ == "__main__":
     ap.add_argument("--kick-gain", type=float, default=None, help="SkillCfg.kick_dir_gain")
     ap.add_argument("--kick-mode", choices=["lineup", "reach"], default=None,
                     help="option-layer KICK (default: reach if a controller needs it, see kick_mode_for)")
+    ap.add_argument("--skill", default=None, help="SkillCfg overrides 'key=val,...' (e.g. kick2=<ckpt>,kick2_gain=1.0)")
     a = ap.parse_args()
     skill_cfg = None
     if a.kick_offset is not None or a.kick_gain is not None:
@@ -364,6 +365,9 @@ if __name__ == "__main__":
         from mjlab_microduck.football.options import SkillCfg
         skill_cfg = dataclasses.replace(SkillCfg(), **{k: v for k, v in (("kick_dir_offset_deg", a.kick_offset),
                                                                           ("kick_dir_gain", a.kick_gain)) if v is not None})
+    if a.skill:
+        from mjlab_microduck.football.options import SkillCfg, skill_cfg_with
+        skill_cfg = skill_cfg_with(skill_cfg or SkillCfg(), a.skill)
     t0 = time.time()
     s, per = play(a.blue, a.red, a.matches, a.duration, a.seed, blue_walker=a.blue_walker, red_walker=a.red_walker,
                   skill_cfg=skill_cfg, kick_mode=a.kick_mode, **game_kw(a))

@@ -111,9 +111,25 @@ class SkillCfg:
     kick2_notouch_s: float = 1.5          # no touch by then: give up (exam: touch <= 0.83 s on its far rows)
     kick2_recover_s: float = 0.1
     kick2_touch_dv: float = 0.15          # m/s ball velocity jump in one 50 Hz step = the touch (the task's latch)
+    kick2_min_speed: float = 0.0          # > 0: the touch also needs the ball this fast after the jump (BallKickReposition
+                                          # latch 0.45: a nudge while stepping up to the ball is not the kick)
     kick2_est_bias: tuple = (0.01, 0.01, 0.02, 0.02)    # ball estimate noise as trained (per kick / per step)
     kick2_est_noise: tuple = (0.003, 0.003, 0.03, 0.03)
     kick2_approach_spot: tuple = (0.105, -0.042)        # approach puts the ball here, facing aim - off
+
+
+def skill_cfg_with(cfg: SkillCfg, spec: str | None) -> SkillCfg:
+    """cfg with 'key=val,key=val' overrides (gpu_play / skill_check --skill), each val cast to the field's type."""
+    import dataclasses
+    if not spec:
+        return cfg
+    kw = {}
+    for item in spec.split(","):
+        k, v = item.split("=", 1)
+        k = k.strip()
+        cur = getattr(cfg, k)          # AttributeError on a typo
+        kw[k] = (v.lower() in ("1", "true", "yes")) if isinstance(cur, bool) else type(cur)(v)
+    return dataclasses.replace(cfg, **kw)
 
 
 def _wrap(a):
@@ -380,6 +396,8 @@ class OptionLayer:
         # -- the kick: touch, launch speed, hand back
         kk = ph_ == PH_KICK
         jump = torch.linalg.norm(bv - self.k2_prev_bv, dim=-1)[:, None] > c.kick2_touch_dv
+        if c.kick2_min_speed > 0:
+            jump = jump & (torch.linalg.norm(bv, dim=-1)[:, None] >= c.kick2_min_speed)
         newt = kk & ~self.k2_touched & jump & (bdist < 0.4)
         self.k2_touched |= newt
         self.k2_t_touch = torch.where(newt, t, self.k2_t_touch)
