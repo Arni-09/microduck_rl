@@ -58,7 +58,8 @@ STAT_KEYS = ("kick_requests", "kicks", "kicks_launched", "kicks_on_target", "kic
              "kick_dir_err_sq", "kick_dir_within_10", "kick_speed_sum", "lineup_s_sum", "lineup_timeouts", "ball_gone",
              "fell_in_kick", "gate_refused", "interrupted", "dribble_starts", "dribble_steps", "dribble_lost",
              "fell_in_dribble", "kick_touches", "kick_no_touch", "kick_vstar_sum", "kick_launch_v_sum",
-             "kick_launch_n", "kick_from_spot", "kick_kick_s_sum")
+             "kick_launch_n", "kick_from_spot", "kick_kick_s_sum",
+             "kick_turns", "turn_timeouts", "turn_left_reach", "turn_s_sum")
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,17 @@ class SkillCfg:
     kick2_est_bias: tuple = (0.01, 0.01, 0.02, 0.02)    # ball estimate noise as trained (per kick / per step)
     kick2_est_noise: tuple = (0.003, 0.003, 0.03, 0.03)
     kick2_approach_spot: tuple = (0.105, -0.042)        # approach puts the ball here, facing aim - off
+    # ---- turn-then-kick (option A, card t_e3797640): with the ball in the kick zone, the walker first pivots ABOUT the
+    # ball (heading turns, ball held near kick2_approach_spot in the robot frame, so the reflex direction turns with the
+    # heading) until the map's predicted residual (kick2_plan) is <= kick2_turn_tol_deg, then the reach kick fires with
+    # the remaining aim. Timeout -> kick now with the clipped aim. Ball leaves the zone while turning -> the normal
+    # approach (lineup_twist, kick at kick2_ok_deg), at most once per request. Applies to every reach-kick robot.
+    kick2_turn: bool = False
+    kick2_turn_tol_deg: float = 10.0
+    kick2_turn_timeout_s: float = 1.0
+    kick2_turn_w: float = 0.8             # rad/s max pivot rate (walker floor WZ_MIN 0.3); 0.8 * 0.15 m = the 0.12 m/s
+                                          # side step the walker does at its VY_MIN floor
+    kick2_turn_kp: float = 1.0            # m/s per m: drift the ball toward kick2_approach_spot while pivoting
 
 
 def skill_cfg_with(cfg: SkillCfg, spec: str | None) -> SkillCfg:
@@ -134,6 +146,34 @@ def skill_cfg_with(cfg: SkillCfg, spec: str | None) -> SkillCfg:
 
 def _wrap(a):
     return torch.remainder(a + math.pi, 2 * math.pi) - math.pi
+
+
+def kick2_plan(c: SkillCfg, bx, by, yaw_err):
+    """Aim input (deg, clipped) and the predicted residual direction error (deg, + = the aim is LEFT of where the kick
+    goes) of a reach kick started now: launch dir vs the trunk ~ off + gain * aim + per_cm * (ball y - spot y) cm
+    (SkillCfg, fitted on launch@200's exam stand rows). bx unused (the map has no x term)."""
+    D = torch.rad2deg(yaw_err)
+    nat = c.kick2_off_deg + c.kick2_per_cm * (by - c.kick2_approach_spot[1]) * 100.0
+    a = ((D - nat) / c.kick2_gain).clamp(-c.kick2_aim_max_deg, c.kick2_aim_max_deg)
+    return a, D - (nat + c.kick2_gain * a)
+
+
+def turn_twist(c: SkillCfg, bx, by, resid_deg):
+    """Walker twist (..., 3) of the turn-then-kick pivot: yaw rate toward a zero residual (+ resid -> turn left), body
+    velocity of a rotation about the ball (vx = w by, vy = -w bx: the ball stays put in the robot frame, so the world
+    launch direction turns with the heading) + a P drift of the ball toward kick2_approach_spot, with the scripted
+    controllers' walker dead-zone floors (walk_cmd)."""
+    sx, sy = c.kick2_approach_spot
+    r = torch.deg2rad(resid_deg)
+    w = torch.clamp(2.0 * r, -c.kick2_turn_w, c.kick2_turn_w)
+    w = torch.where(resid_deg.abs() > c.kick2_turn_tol_deg, torch.sign(w) * torch.clamp(w.abs(), min=WZ_MIN), w)
+    vx = w * by + c.kick2_turn_kp * (bx - sx)
+    vy = -w * bx + c.kick2_turn_kp * (by - sy)
+    vx = vx.clamp(-0.1, V_MAX)
+    vy = vy.clamp(-VY_MIN, VY_MIN)
+    vx = torch.where(vx.abs() > 0.04, torch.sign(vx) * torch.clamp(vx.abs(), min=VX_MIN), 0.0)
+    vy = torch.where(vy.abs() > 0.04, torch.sign(vy) * torch.clamp(vy.abs(), min=VY_MIN), 0.0)
+    return torch.stack([vx, vy, w], -1)
 
 
 def _yaw_of(qpos, fq, dev):
@@ -221,6 +261,9 @@ class OptionLayer:
             self.k2_vstar = torch.ones(W, R, device=dev)
             self.k2_launch_done = torch.zeros(W, R, dtype=torch.bool, device=dev)
             self.k2_prev_bv = torch.zeros(W, 2, device=dev)
+            self.k2_t_turn = torch.zeros(W, R, device=dev)        # time spent pivoting in this kick request
+            self.k2_fellback = torch.zeros(W, R, dtype=torch.bool, device=dev)   # ball left the zone mid-turn
+            self.k2_turning = torch.zeros(W, R, dtype=torch.bool, device=dev)
         self.walker_of = (torch.zeros(W, R, dtype=torch.long, device=dev) if walker_of is None
                           else walker_of.to(dev).long())
         self.gen = torch.Generator(device=dev)       # own stream: the physics' RNG use stays unchanged
@@ -273,6 +316,9 @@ class OptionLayer:
         self.stats_t["kick_requests"] += start_k.float()
         self.t_phase = torch.where(st & (new != ph), 0.0, self.t_phase)
         self.t_lineup = torch.where(start_k, 0.0, self.t_lineup)
+        if self.reach:
+            self.k2_t_turn = torch.where(start_k, 0.0, self.k2_t_turn)
+            self.k2_fellback = torch.where(start_k, False, self.k2_fellback)
         self.phase = torch.where(st, new, ph)
         upd = st | ((ph == PH_LINEUP) & (option == OPT_KICK))     # a line-up may re-aim; a running kick may not
         self.target = torch.where(upd[..., None], target, self.target)
@@ -350,13 +396,7 @@ class OptionLayer:
         return torch.where(at_goal, c.kick2_vstar[1], v)
 
     def kick2_plan(self, bx, by, yaw_err):
-        """Aim input (deg, clipped) and the predicted residual direction error (deg) of a reach kick started now:
-        launch dir vs the trunk ~ off + gain * aim + per_cm * (ball y - spot y) cm (SkillCfg, fitted on the exam)."""
-        c = self.cfg
-        D = torch.rad2deg(yaw_err)
-        nat = c.kick2_off_deg + c.kick2_per_cm * (by - c.kick2_approach_spot[1]) * 100.0
-        a = ((D - nat) / c.kick2_gain).clamp(-c.kick2_aim_max_deg, c.kick2_aim_max_deg)
-        return a, D - (nat + c.kick2_gain * a)
+        return kick2_plan(self.cfg, bx, by, yaw_err)
 
     def _reach_transitions(self, ph, ph_, t, new, bx, by, bdist, aim, yaw_err, bb, bv, tilt, fallen):
         """kick_mode 'reach': LINEUP = a short approach, left as soon as the ball is in the kick zone with a reachable
@@ -375,7 +415,24 @@ class OptionLayer:
         inz = (bx >= zx0) & (bx <= zx1) & (by >= zy0) & (by <= zy1)
         bspd = torch.linalg.norm(bv, dim=-1)[:, None]
         a_deg, resid = self.kick2_plan(bx, by, yaw_err)
-        go = ap & ~(gone | fell | tout) & inz & (bspd <= c.kick2_ball_max) & (resid.abs() <= c.kick2_ok_deg)
+        slow = bspd <= c.kick2_ball_max
+        live_ap = ap & ~(gone | fell | tout)
+        if c.kick2_turn:      # turn-then-kick: pivot while the ball is in the zone, kick at tol (or the timeout)
+            turn = live_ap & inz & ~self.k2_fellback
+            left = live_ap & ~inz & ~self.k2_fellback & (self.k2_t_turn > 0)
+            self.k2_fellback |= left
+            S["turn_left_reach"] += left.float()
+            S["kick_turns"] += (turn & (self.k2_t_turn == 0)).float()
+            t_out = turn & (self.k2_t_turn >= c.kick2_turn_timeout_s)
+            go_t = turn & slow & ((resid.abs() <= c.kick2_turn_tol_deg) | t_out)
+            S["turn_timeouts"] += (go_t & (resid.abs() > c.kick2_turn_tol_deg)).float()
+            S["turn_s_sum"] += torch.where(go_t, self.k2_t_turn, 0.0)
+            go_a = live_ap & self.k2_fellback & inz & slow & (resid.abs() <= c.kick2_ok_deg)
+            go = go_t | go_a
+            self.k2_turning = turn & ~go
+            self.k2_t_turn = torch.where(turn, self.k2_t_turn + 0.02, self.k2_t_turn)
+        else:
+            go = live_ap & inz & slow & (resid.abs() <= c.kick2_ok_deg)
         self.aim_in = torch.where(go, torch.deg2rad(a_deg), self.aim_in)
         self.kick_from = torch.where(go[..., None], bb, self.kick_from)
         self.kick_aim = torch.where(go, aim, self.kick_aim)
@@ -506,6 +563,9 @@ class OptionLayer:
                 ltw = lineup_twist(pos, yaw, bb, aim, c.kick_spot)
             else:               # approach: ball on the spot, facing the aim minus the kick's natural offset
                 ltw = lineup_twist(pos, yaw, bb, aim - math.radians(c.kick2_off_deg), c.kick2_approach_spot)
+                if c.kick2_turn:    # pivot about the ball (turn-then-kick) instead while the ball is in the zone
+                    _, resid_now = self.kick2_plan(bx, by, yaw_err)
+                    ltw = torch.where(self.k2_turning[..., None], turn_twist(c, bx, by, resid_now), ltw)
                 if self.lineup_any:
                     ltw = torch.where(self.reach_of[..., None], ltw, lineup_twist(pos, yaw, bb, aim, c.kick_spot))
             cmd[..., :3] = torch.where(lu[..., None], ltw, cmd[..., :3])

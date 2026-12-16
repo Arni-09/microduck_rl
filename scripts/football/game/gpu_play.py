@@ -153,7 +153,9 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
         import dataclasses
         sc = skill_cfg or SkillCfg()
         km_b = km_r = None
-        if kick_mode is not None or skill_cfg is None:
+        # the controllers pick the kick unless --kick-mode says otherwise or a --skill override set kick_mode itself
+        # (before 16 Dec any skill_cfg, e.g. --skill / --kick-offset, silently kept the default lineup kick)
+        if kick_mode is not None or skill_cfg is None or sc.kick_mode == SkillCfg().kick_mode:
             km_b, km_r = (kick_mode, kick_mode) if kick_mode else (kick_mode_for(blue), kick_mode_for(red))
             sc = dataclasses.replace(sc, kick_mode=km_b if km_b == km_r else "mixed")
         layer = OptionLayer(env.phys, sc, walker_names=(bw, rw),
@@ -277,6 +279,9 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
                 kick_vstar=float(g["kick_vstar_sum"].sum()) / max(float(g["kicks"].sum()), 1),
                 kick_launch_v=float(g["kick_launch_v_sum"].sum()) / max(float(g["kick_launch_n"].sum()), 1),
                 kick_s_mean=float(g["kick_kick_s_sum"].sum()) / max(float(g["kicks"].sum()), 1),
+                kick_turns=float(g["kick_turns"].mean()), turn_timeouts=float(g["turn_timeouts"].mean()),
+                turn_left_reach=float(g["turn_left_reach"].mean()),
+                turn_s_mean=float(g["turn_s_sum"].sum()) / max(float(g["kick_turns"].sum()), 1),
                 time_share={p: float(g[f"steps_{p}"].sum()) / (hl_robot_steps * W) for p in
                             ("walk", "dribble", "lineup", "settle", "kick", "recover")})
     per = [dict(blue_goals=int(b), red_goals=int(r), blue_falls=int(bf), red_falls=int(rf),
@@ -318,6 +323,8 @@ def fmt_skills(s):
                    + (f"; REACH: touches {k['kick_touches']:.2f}, no touch {k['kick_no_touch']:.2f}, no approach "
                       f"{k['kicks_without_approach']:.2f}, v* {k['kick_vstar']:.2f}, launch v {k['kick_launch_v']:.2f}, "
                       f"kick {k['kick_s_mean']:.2f} s" if k.get("kick_mode") == "reach" else "")
+                   + (f"; TURN: turns {k['kick_turns']:.2f}, {k['turn_s_mean']:.2f} s, timeouts "
+                      f"{k['turn_timeouts']:.2f}, left reach {k['turn_left_reach']:.2f}" if k.get("kick_turns") else "")
                    + f") | dribbles {k['dribble_starts']:.1f}/match (lost "
                    f"{k['dribble_lost']:.2f}, fell {k['fell_in_dribble']:.2f}) | time: "
                    + " ".join(f"{p} {v:.3f}" for p, v in ts.items()))
