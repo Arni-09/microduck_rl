@@ -7048,6 +7048,93 @@ def kick_reach_overshoot(env: ManagerBasedRlEnv, asset_name: str = "ball", windo
     return torch.where(on, ((fwd - kr.vstar) / kr.vstar).clamp(0.0, max_rel), 0.0)
 
 
+KICK_METRIC_BUCKETS = ((0.0, 10.0), (10.0, 20.0), (20.0, 30.0), (30.0, 40.0))   # |aim - reflex dir| deg (exam --offsets)
+
+
+class kick_launch_metrics:
+    """Kick-family skill metrics for wandb (MetricsTermCfg, reduce="last"; BallKickReach / Launch / Reposition).
+
+    READ-ONLY on the kick state (`env._kr`, never `_kick_reach_update`: no RNG, no latch), so rewards / obs are
+    bit-identical with the term on or off (tests/test_kick_metrics.py). Every step it snapshots the episode's latched
+    kick (compute() runs after the rewards and BEFORE the reset events wipe `env._kr`); at the reset it writes per-EPISODE
+    values for the ending episodes into env.extras["log"] as 1-D tensors, which rsl_rl's logger concatenates over the
+    iteration -> true per-episode means. mjlab only rebuilds extras["log"] on a step with resets and rsl_rl appends it
+    EVERY step, so a stale dict would count the same episodes again: compute() swaps in a copy with these keys empty.
+      Episode_Metrics/kick_launched     share of ending episodes with a launch
+      Episode_Metrics/kick_touched      share with a touch (the task's latch)
+      (Episode_Metrics/kick_skill = mjlab's own value of this term: the launched share, step-weighted; ignore)
+      over LAUNCHED episodes only (not diluted by episodes that ended before / without a kick):
+      kick_dir_err_deg   |launch dir - aim|, deg (launch = ball velocity KICK_LAUNCH_S after the touch, as the exam)
+      kick_within10      |err| <= 10 deg
+      kick_t_launch_s    touch time since the reset (the strike; the launch is KICK_LAUNCH_S later)
+      kick_speed_ratio   |launch velocity| / v*
+      kick_within10_off<lo>_<hi>   (buckets=True, BallKickReposition) within10 per |aim offset from the reflex| bucket
+    A key whose subset is empty in a whole iteration logs NaN (e.g. a bucket outside the current curriculum range)."""
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        self._env = env
+        n, d = env.num_envs, env.device
+        self.buckets = bool(cfg.params.get("buckets", False))
+        self.launched = torch.zeros(n, dtype=torch.bool, device=d)
+        self.touched = torch.zeros(n, dtype=torch.bool, device=d)
+        self.err = torch.zeros(n, device=d)
+        self.t_kick = torch.zeros(n, device=d)
+        self.ratio = torch.zeros(n, device=d)
+        self.offset = torch.zeros(n, device=d)
+        self._empty = torch.zeros(0, device=d)
+        self.keys = ["Episode_Metrics/kick_" + k for k in
+                     ("launched", "touched", "dir_err_deg", "within10", "t_launch_s", "speed_ratio")]
+        if self.buckets:
+            self.keys += [f"Episode_Metrics/kick_within10_off{lo:02.0f}_{hi:02.0f}" for lo, hi in KICK_METRIC_BUCKETS]
+
+    def __call__(self, env: ManagerBasedRlEnv, buckets: bool = False) -> torch.Tensor:
+        lg = env.extras.get("log")
+        if lg and self.keys[0] in lg:   # new dict object: the logger's reference to the old one keeps its data
+            env.extras["log"] = {**lg, **{k: self._empty for k in self.keys}}
+        kr = env.__dict__.get("_kr")
+        if kr is None:
+            return self.launched.float()
+        kd = _ball_kick_dir(env)
+        v = kr.v_launch
+        fwd = (v * kd).sum(dim=1)
+        lat = v[:, 1] * kd[:, 0] - v[:, 0] * kd[:, 1]
+        self.launched = kr.launched.clone()
+        self.touched = kr.touched.clone()
+        self.err = torch.rad2deg(torch.atan2(lat, fwd)).abs()
+        self.t_kick = kr.t_kick.clone()
+        self.ratio = v.norm(dim=1) / kr.vstar.clamp(min=1e-6)
+        self.offset = torch.rad2deg(kr.aim_offset).abs()
+        return self.launched.float()
+
+    def reset(self, env_ids=None):
+        if env_ids is None or isinstance(env_ids, slice):
+            env_ids = torch.arange(self._env.num_envs, device=self._env.device)
+        log = self._env.extras.setdefault("log", {})
+        ids = env_ids.to(self._env.device).long()
+        lm = self.launched[ids]
+        w10 = (self.err[ids] <= 10.0).float()
+        log["Episode_Metrics/kick_launched"] = lm.float()
+        log["Episode_Metrics/kick_touched"] = self.touched[ids].float()
+        log["Episode_Metrics/kick_dir_err_deg"] = self.err[ids][lm]
+        log["Episode_Metrics/kick_within10"] = w10[lm]
+        log["Episode_Metrics/kick_t_launch_s"] = self.t_kick[ids][lm]
+        log["Episode_Metrics/kick_speed_ratio"] = self.ratio[ids][lm]
+        if self.buckets:
+            off = self.offset[ids]
+            for lo, hi in KICK_METRIC_BUCKETS:
+                m = lm & (off >= lo) & (off < hi)
+                log[f"Episode_Metrics/kick_within10_off{lo:02.0f}_{hi:02.0f}"] = w10[m]
+        self.launched[ids] = False
+        self.touched[ids] = False
+
+
+def add_kick_launch_metrics(cfg, buckets: bool = False):
+    """Register kick_launch_metrics as cfg.metrics["kick_skill"] (its own reduce-"last" value = step-weighted launched share)."""
+    from mjlab.managers.metrics_manager import MetricsTermCfg
+    cfg.metrics["kick_skill"] = MetricsTermCfg(func=kick_launch_metrics, reduce="last", params={"buckets": buckets})
+    return cfg
+
+
 def single_foot_grounded_reward(
     env: ManagerBasedRlEnv,
     sensor_name: str,

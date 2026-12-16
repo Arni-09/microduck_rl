@@ -881,6 +881,7 @@ def make_microduck_ball_kick_reach_env_cfg(play: bool = False) -> ManagerBasedRl
             params={"event_name": "kick_reach",
                     "param_stages": [{"step": it * 24, "params": {"reach": s}} for it, s in REACH_STAGES]},
         )
+    microduck_mdp.add_kick_launch_metrics(cfg)   # wandb skill metrics, read-only (rewards / obs unchanged)
     return cfg
 
 
@@ -974,6 +975,7 @@ def make_microduck_ball_kick_reposition_env_cfg(play: bool = False) -> ManagerBa
             params={"event_name": "kick_reach", "param_stages": [
                 {"step": it * 24, "params": {"aim_offset_deg": o}} for it, o in REPO_AIM_OFFSET_STAGES]},
         )
+    microduck_mdp.add_kick_launch_metrics(cfg, buckets=True)   # + within10 per aim-offset bucket
     return cfg
 
 
