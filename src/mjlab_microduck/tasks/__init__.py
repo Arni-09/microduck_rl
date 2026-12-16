@@ -54,12 +54,14 @@ from .microduck_ball_kick_env_cfg import (
     make_microduck_ball_kick_reach_env_cfg,
     make_microduck_ball_kick_launch_env_cfg,
     make_microduck_ball_kick_launch_dir_laplace_env_cfg,
+    make_microduck_ball_kick_reposition_env_cfg,
     MicroduckBallKickAimRlCfg,
     MicroduckBallKickAimWalkStartRlCfg,
     MicroduckBallKickAimWalkStartDirGateRlCfg,
     MicroduckBallKickReachRlCfg,
     MicroduckBallKickLaunchRlCfg,
     MicroduckBallKickLaunchDirLaplaceRlCfg,
+    MicroduckBallKickRepositionRlCfg,
     MicroduckBallKickRlCfg,
     MicroduckBallKickSeeRlCfg,
     MicroduckBallKickLeftRlCfg,
@@ -292,6 +294,15 @@ register_mjlab_task(
     env_cfg=make_microduck_ball_kick_launch_dir_laplace_env_cfg(),
     play_env_cfg=make_microduck_ball_kick_launch_dir_laplace_env_cfg(play=True),
     rl_cfg=MicroduckBallKickLaunchDirLaplaceRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+# Reposition: a kick that may step / turn first; aim drawn relative to the reflex direction (curriculum to +-45 deg),
+# discount undone up to 1 s, kick latch needs a real strike (card t_d6fe4a7c).
+register_mjlab_task(
+    task_id="Mjlab-BallKickReposition-Flat-MicroDuck",
+    env_cfg=make_microduck_ball_kick_reposition_env_cfg(),
+    play_env_cfg=make_microduck_ball_kick_reposition_env_cfg(play=True),
+    rl_cfg=MicroduckBallKickRepositionRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

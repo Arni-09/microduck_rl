@@ -929,6 +929,54 @@ def make_microduck_ball_kick_launch_dir_laplace_env_cfg(play: bool = False) -> M
     return cfg
 
 
+# ── BallKickReposition: a kick that may step / turn before it kicks (card t_d6fe4a7c, Filip 16 Dec) ─────────────────
+# Why (notebook "Kick direction: Laplace" Result): across 3 reward shapes the reach/launch kicks strike within ~0.2 s and
+# the launch direction stays a FIXED function of where the ball is (~3.7 deg per cm of ball y, aim gain ~0.45, +offset):
+# the robot never repositions. Aiming a side ball needs a step or a turn first = a new behaviour, which a warm start from
+# the reflex does not find while (1) the reflex is nearly as good as the target on most draws (aim +-30 uniform, the
+# reflex already lands within ~15-20 deg) and (2) the discount makes 0.7 s of repositioning cost 30% of the pay.
+# Changes vs BallKickLaunchDirLaplace (warm start: launch@200 of BallKickLaunch, the speed-input candidate):
+#   - aim relative to the reflex: aim = clip(natural(ball y) + U(+-offset), +-AIM_MAX) (kick_natural_dir = launch@200's
+#     fitted aim-0 direction), offset curriculum 20 -> 45 deg, so the reflex becomes unprofitable step by step
+#     (a 40-deg offset leaves the reflex ~22 deg off -> Laplace pays 0.40 vs 1.0).
+#   - time: the PPO discount is undone up to REPO_FREE_S (a kick at 1.0 s worth as much as at 0.2 s), replaced by a mild
+#     exp(-t / 5 s) (18% per second), and no pay for a touch after REPO_DEADLINE_S. The critic sees the episode time
+#     (body slot 3, critic only; the actor's obs are unchanged).
+#   - the kick latch needs the ball at >= REPO_KICK_MIN_SPEED after the strike: a dribble nudge while stepping up to
+#     the ball no longer counts as THE kick (game nudges leave it at ~0.1-0.3 m/s; launch@200's kicks >= 0.77).
+#   - wider side balls for the non-game starts (box y +-0.12 -> +-0.16 m); game starts as recorded.
+# Unchanged: the launch score itself (Laplace 20 deg direction x speed Laplace 0.3, floor 0.1, weight 50, window 1 s
+# after the touch: bounded, latched, a product so a fast wrong kick pays little), stand/support/regularizer terms, DR.
+REPO_AIM_OFFSET_STAGES = [(0, 20.0), (100, 30.0), (200, 40.0), (300, 45.0)]   # (iteration, max |aim - natural| deg)
+REPO_NATURAL_DIR = (3.0, 350.0, 40.0)        # deg, deg per m of ball y from the spot, clip deg (kick_natural_dir)
+REPO_AIM_MAX_DEG = 60.0
+REPO_KICK_MIN_SPEED = 0.45                   # m/s after the strike
+REPO_FREE_S, REPO_TAU_S, REPO_DEADLINE_S = 1.0, 5.0, 2.0
+REPO_BOX = (0.07, 0.28, -0.16, 0.16)
+REPO_CRITIC_TIME_SCALE = 0.005               # 2 s -> 0.01 = ~1 sd of the empty slot's divisor
+REPO_GAMMA = 0.99                            # = the runner's PPO gamma (test-locked): the discount being undone
+
+
+def make_microduck_ball_kick_reposition_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_ball_kick_launch_dir_laplace_env_cfg(play=play)
+    kp = cfg.events["kick_reach"].params
+    kp.update(kick_min_speed=REPO_KICK_MIN_SPEED, natural_dir=REPO_NATURAL_DIR, aim_max_deg=REPO_AIM_MAX_DEG,
+              full_box=REPO_BOX,
+              aim_offset_deg=REPO_AIM_OFFSET_STAGES[-1][1] if play else REPO_AIM_OFFSET_STAGES[0][1])
+    r = cfg.rewards["kick_launch"]
+    r.params = {**r.params, "free_s": REPO_FREE_S, "comp_gamma": REPO_GAMMA, "tau_s": REPO_TAU_S,
+                "deadline_s": REPO_DEADLINE_S}
+    cfg.observations["critic"].terms["body_command"] = ObservationTermCfg(
+        func=microduck_mdp.kick_reach_cmd_obs, params={"time_scale": REPO_CRITIC_TIME_SCALE})
+    if not play:
+        cfg.curriculum["aim_offset"] = CurriculumTermCfg(
+            func=microduck_mdp.event_param_curriculum,
+            params={"event_name": "kick_reach", "param_stages": [
+                {"step": it * 24, "params": {"aim_offset_deg": o}} for it, o in REPO_AIM_OFFSET_STAGES]},
+        )
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 def _ball_kick_rl_cfg(kick_foot: str) -> RslRlOnPolicyRunnerCfg:
@@ -1003,4 +1051,8 @@ MicroduckBallKickLaunchRlCfg = dataclasses.replace(
 MicroduckBallKickLaunchDirLaplaceRlCfg = dataclasses.replace(
     MicroduckBallKickRlCfg, experiment_name="ball_kick_launch_dirlaplace", run_name="ball_kick_launch_dirlaplace",
     max_iterations=300, save_interval=50,
+)
+MicroduckBallKickRepositionRlCfg = dataclasses.replace(
+    MicroduckBallKickRlCfg, experiment_name="ball_kick_reposition", run_name="ball_kick_reposition",
+    max_iterations=600, save_interval=50,
 )

@@ -6736,6 +6736,16 @@ KICK_REACH_SPOT = (0.105, -0.042)   # kick B's nominal ball spot (robot yaw fram
 KICK_LAUNCH_S = 0.2   # launch = ball velocity this long after the touch (BallKickLaunch, card t_cc54e853)
 
 
+def kick_natural_dir(dy: torch.Tensor, c_deg: float = 3.0, k_deg_per_m: float = 350.0, clip_deg: float = 40.0):
+    """Natural (reflex) kick direction, rad (+ = left of the heading), for a ball dy m left of KICK_REACH_SPOT.
+
+    Fitted on launch@200 (kick-launch-from-reach499-s1, the reach-family reflex kick) at aim 0, stand rows at x 0.105:
+    dy 0 / +4 / +8 / -6 cm -> launch dir +0 / +18 / +35 / -14 deg (least squares 3.5 deg/cm, ~+3..5 deg offset).
+    BallKickReposition draws its aim as this + an offset, so the offset is how far a reflex kick would miss
+    (its aim gain ~0.45 realises about half of the aim on top). Clipped: the line is a fit inside |dy| <= 8 cm."""
+    return torch.deg2rad((c_deg + k_deg_per_m * dy).clamp(-clip_deg, clip_deg))
+
+
 def _kick_reach_buffers(env: ManagerBasedRlEnv):
     kr = env.__dict__.get("_kr")
     if kr is None:
@@ -6747,7 +6757,10 @@ def _kick_reach_buffers(env: ManagerBasedRlEnv):
             bias=torch.zeros(n, 4, device=d), hold=torch.zeros(n, 4, device=d), held0=torch.zeros(n, 4, device=d),
             noise_std=torch.zeros(4, device=d), touch_dv=0.15, step=-1,
             launched=torch.zeros(n, dtype=torch.bool, device=d), v_launch=torch.zeros(n, 2, device=d),
-            launch_s=KICK_LAUNCH_S)
+            launch_s=KICK_LAUNCH_S, kick_min_speed=0.0, aim_offset=torch.zeros(n, device=d),
+            age=torch.zeros(n, dtype=torch.long, device=d), t_kick=torch.zeros(n, device=d))
+        # age / t_kick: env steps since OUR reset and the touch time on that clock. episode_length_buf is not a
+        # since-reset clock for the first episode (train.py starts every env at a random episode length).
         env._kr = kr
     return kr
 
@@ -6776,9 +6789,13 @@ def _kick_reach_update(env: ManagerBasedRlEnv, asset_name: str = "ball"):
     kr.step = env.common_step_counter
     v = torch.nan_to_num(env.scene[asset_name].data.root_link_lin_vel_w[:, :2])
     jump = (v - kr.prev_v).norm(dim=1) > kr.touch_dv
+    if kr.kick_min_speed > 0:   # BallKickReposition: a dribble nudge (slow ball after the jump) is not the kick
+        jump &= v.norm(dim=1) >= kr.kick_min_speed
     t_now = env.episode_length_buf.float() * env.step_dt
     new = jump & ~kr.touched
+    kr.age += 1
     kr.t_touch = torch.where(new, t_now, kr.t_touch)
+    kr.t_kick = torch.where(new, kr.age.float() * env.step_dt, kr.t_kick)
     kr.touched |= jump
     kr.prev_v = v
     # launch: the ball's velocity launch_s after the touch (contact over, the kick's outcome), latched once
@@ -6813,6 +6830,10 @@ def reset_kick_reach(
     ball_radius: float = 0.035,
     asset_name: str = "ball",
     fixed: dict | None = None,
+    kick_min_speed: float = 0.0,
+    aim_offset_deg: float | None = None,
+    natural_dir: tuple = (3.0, 350.0, 40.0),
+    aim_max_deg: float = 60.0,
 ):
     """BallKickReach reset (register right after set_ground_state; replaces walk_start / reset_ball / kick_aim /
     kick_ball_estimate of the BallKickAim chain).
@@ -6827,6 +6848,9 @@ def reset_kick_reach(
     deg, rotating the kick direction (heading at reset). Target ball speed U(vstar_range) m/s.
     ``fixed`` (exams): per-env tensors over ALL envs {robot: long 0 stand / 1 game row / 2 walker row, row: long,
     ball: (N, 2) yaw-frame position from the root, vel: (N, 2), aim: rad, vstar} replace the random draws.
+    BallKickReposition: ``aim_offset_deg`` set -> the aim is drawn RELATIVE to the ball's natural (reflex) direction,
+    aim = clip(kick_natural_dir(ball y) + U(± aim_offset_deg), ± aim_max_deg), so the offset sets how far a reflex
+    kick would miss; ``kick_min_speed`` > 0 -> only a strike that leaves the ball at >= that speed latches the kick.
     """
     if env_ids is None or len(env_ids) == 0:
         return
@@ -6892,20 +6916,31 @@ def reset_kick_reach(
 
     # -- aim (kick direction = heading rotated by the aim) and target speed
     amax = math.radians(aim_range_deg[0] + reach * (aim_range_deg[1] - aim_range_deg[0]))
-    a = (torch.rand(n, device=dev) * 2 - 1) * amax if fx is None else fx["aim"].float()
+    if fx is not None:
+        a = fx["aim"].float()
+    elif aim_offset_deg is not None:
+        nat = kick_natural_dir(pos[:, 1] - sy, *natural_dir)
+        lim = math.radians(aim_max_deg)
+        a = (nat + (torch.rand(n, device=dev) * 2 - 1) * math.radians(aim_offset_deg)).clamp(-lim, lim)
+    else:
+        a = (torch.rand(n, device=dev) * 2 - 1) * amax
     if not hasattr(env, "_kick_aim"):
         env._kick_aim = torch.zeros(env.num_envs, device=dev)
     env._kick_aim[ids] = a
     kd = _ball_kick_dir(env)
     kd[ids, 0], kd[ids, 1] = torch.cos(yaw + a), torch.sin(yaw + a)
     kr = _kick_reach_buffers(env)
+    kr.aim_offset[ids] = a - kick_natural_dir(pos[:, 1] - sy, *natural_dir)
     kr.vstar[ids] = (vstar_range[0] + torch.rand(n, device=dev) * (vstar_range[1] - vstar_range[0])) if fx is None \
         else fx["vstar"].float()
 
     # -- touch latch + ball estimate
     kr.touch_dv = touch_dv
+    kr.kick_min_speed = kick_min_speed
     kr.noise_std = torch.as_tensor(est_noise_std, device=dev, dtype=torch.float)
     kr.touched[ids] = False
+    kr.age[ids] = 0
+    kr.t_kick[ids] = 0.0
     kr.launched[ids] = False
     kr.v_launch[ids] = 0.0
     kr.t_touch[ids] = 0.0
@@ -6929,15 +6964,19 @@ def kick_reach_ball_obs(env: ManagerBasedRlEnv, aim_gain: float = 0.2, held: boo
 
 
 def kick_reach_cmd_obs(env: ManagerBasedRlEnv, vel_scale: float = 0.033, vstar_mid: float = 1.0,
-                       vstar_scale: float = 0.025) -> torch.Tensor:
+                       vstar_scale: float = 0.025, time_scale: float = 0.0) -> torch.Tensor:
     """Body-command slot (6): [ball vx, ball vy] * vel_scale (yaw frame, frozen at the touch), (target speed - mid) *
     vstar_scale, 0, 0, 0. The slot was always 0 for kick B (normalizer std 0 -> divisor 0.01, and with ~3.7e8 samples
     behind it the running stats barely move in a few hundred iterations), so the scales put the trained ranges at
-    about ±1 after normalizing: 0.3 m/s -> 0.01, target 0.6 / 1.4 -> ∓0.01."""
+    about ±1 after normalizing: 0.3 m/s -> 0.01, target 0.6 / 1.4 -> ∓0.01.
+    ``time_scale`` > 0 (BallKickReposition, CRITIC only): slot 3 = time since the reset * time_scale. The kick pay there
+    depends on when the kick happens (discount compensation, deadline), which the critic can't see otherwise."""
     kr = _kick_reach_update(env)
     out = torch.zeros(env.num_envs, 6, device=env.device)
     out[:, :2] = kr.hold[:, 2:4] * vel_scale
     out[:, 2] = (kr.vstar - vstar_mid) * vstar_scale
+    if time_scale > 0:
+        out[:, 3] = kr.age.float() * env.step_dt * time_scale
     return out
 
 
@@ -6958,7 +6997,9 @@ def kick_reach_pay(env: ManagerBasedRlEnv, asset_name: str = "ball", dir_std_deg
 
 
 def kick_launch_pay(env: ManagerBasedRlEnv, asset_name: str = "ball", dir_std_deg: float = 12.0, floor: float = 0.1,
-                    speed_scale: float = 0.3, window_s: float = 1.0, dir_shape: str = "gauss") -> torch.Tensor:
+                    speed_scale: float = 0.3, window_s: float = 1.0, dir_shape: str = "gauss",
+                    free_s: float = 0.0, comp_gamma: float = 1.0, tau_s: float = 0.0,
+                    deadline_s: float = 0.0) -> torch.Tensor:
     """BallKickLaunch kick pay (card t_cc54e853): score the LAUNCH, not the rolling ball. At launch_s after the touch
     the ball velocity is latched; from then until window_s after the touch pay every step
         exp(-|v_fwd - v*| / speed_scale) * (floor + (1 - floor) exp(-(e / dir_std)^2)),  e = launch dir vs the aim.
@@ -6966,6 +7007,12 @@ def kick_launch_pay(env: ManagerBasedRlEnv, asset_name: str = "ball", dir_std_de
     than an over-hit (and under-speed cost twice the overshoot), so v* 0.6 -> 1.16 m/s; the 0.3 gate floor paid 30%
     for any direction. Laplace (not Gaussian) on the speed keeps a gradient from far off (1.16 vs 0.6 -> 0.15).
     Bounded (one launch, (window_s - launch_s) / dt steps); after the launch nothing the robot does changes it.
+    Time factor (BallKickReposition; all off by default = the BallKickLaunch pay unchanged), from the touch time t
+    (since the reset):
+      comp_gamma^(-min(t, free_s) / dt)   undoes the PPO discount up to free_s: a kick at 0.9 s is worth as much as
+                                          one at 0.2 s (the discount alone makes 0.7 s of repositioning cost 30%)
+      exp(-t / tau_s)                     a mild, explicit "don't dawdle" (tau 5 s: 18% per second)
+      0 if t > deadline_s                 no pay for a kick that comes too late
     Positive -> positive weight."""
     kr = _kick_reach_update(env, asset_name)
     kd = _ball_kick_dir(env)
@@ -6978,6 +7025,13 @@ def kick_launch_pay(env: ManagerBasedRlEnv, asset_name: str = "ball", dir_std_de
     shape = torch.exp(-e.abs()) if dir_shape == "laplace" else torch.exp(-e ** 2)
     gate = floor + (1.0 - floor) * shape
     score = torch.exp(-(fwd - kr.vstar).abs() / speed_scale) * gate
+    t = kr.t_kick     # since the reset (not episode_length_buf: random for the first episode)
+    if free_s > 0 and comp_gamma < 1.0:
+        score = score * comp_gamma ** (-(t.clamp(max=free_s) / env.step_dt))
+    if tau_s > 0:
+        score = score * torch.exp(-t / tau_s)
+    if deadline_s > 0:
+        score = torch.where(t <= deadline_s + 1e-6, score, 0.0)
     on = kr.launched & (env.episode_length_buf.float() * env.step_dt - kr.t_touch <= window_s)
     return torch.where(on, score, 0.0)
 
