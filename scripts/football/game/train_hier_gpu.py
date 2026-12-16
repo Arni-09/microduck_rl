@@ -62,6 +62,23 @@ def hier_selector_actions(st, pitch, layer, cfg):
     return torch.cat(a, 1), torch.cat(w, 1)
 
 
+def anchor_beta_at(k, beta, beta_final, iters):
+    """KL-anchor weight at the k-th iteration of this run (k = it - start_it): constant `beta`, or linear from
+    `beta` (k = 0) to `beta_final` (k = iters) when beta_final is given."""
+    if beta_final is None or iters <= 0:
+        return beta
+    f = min(max(k / iters, 0.0), 1.0)
+    return beta + (beta_final - beta) * f
+
+
+def add_anchor(loss, akl, beta, warm):
+    """PPO loss + beta * anchor KL. beta <= 0 (or critic warm-up) leaves the loss untouched: the anchor KL is
+    then a logged statistic only and never enters the graph."""
+    if warm or beta <= 0:
+        return loss
+    return loss + beta * akl
+
+
 def make_ckpt(net, opt, it, a, lr, npt):
     return dict(model=net.state_dict(), opt=opt.state_dict() if opt is not None else None, iter=it,
                 hidden=(256, 256), args=vars(a), lr=lr, n_per_team=npt, walker=a.walker, selector=True,
@@ -101,6 +118,8 @@ def main():
     ap.add_argument("--pool-glob", default=None, help="extra frozen selector opponents for the past pool")
     ap.add_argument("--anchor", default=None, help="BC selector for the KL anchor (default: --init if it is iter 0)")
     ap.add_argument("--anchor-beta", type=float, default=0.05)
+    ap.add_argument("--anchor-beta-final", type=float, default=None,
+                    help="decay the anchor weight linearly from --anchor-beta to this over --iters (default: constant)")
     ap.add_argument("--critic-warmup", type=int, default=0, help="first N iterations update the critic only")
     ap.add_argument("--kl-target", type=float, default=0.005)
     ap.add_argument("--kick-mode", choices=["lineup", "reach"], default=None,
@@ -160,7 +179,8 @@ def main():
 
     refill_slots()
     print(f"[init] {a.init} iter {start_it} | pool {len(pool)} | lr {lr:.1e} ent {a.ent} anchor {a.anchor} "
-          f"beta {a.anchor_beta} | walker {a.walker} | opp scripted {a.opp_scripted}", flush=True)
+          f"beta {a.anchor_beta}" + (f" -> {a.anchor_beta_final} over {a.iters} it" if a.anchor_beta_final is not None
+                                     else "") + f" | walker {a.walker} | opp scripted {a.opp_scripted}", flush=True)
 
     env = GpuFootballEnv(GpuEnvCfg(
         episode_s=a.episode_s, random_kickoff_prob=a.random_kickoff_prob,
@@ -195,9 +215,11 @@ def main():
             "dec_dribble", "dec_kick", "dec_pass", "mean_k", "max_k", "committed_share", "recovering_share",
             "dropped_nan", "nan_worlds", "kick_requests", "kicks", "kicks_launched", "lineup_timeouts", "ball_gone",
             "dribble_starts", "ep_done", "self_goals", "past_gf", "past_ga", "scr_gf", "scr_ga", "scr_n", "past_n",
-            "falls_per_ep", "collect_s", "update_s"]
+            "falls_per_ep", "collect_s", "update_s", "anchor_beta"]
     if new_log:
         logw.writerow(cols)
+    elif "anchor_beta" not in open(log_path).readline():
+        cols.remove("anchor_beta")        # resuming a run whose log predates the column: keep its header
     total_steps = 0
     t_start = time.time()
     team_of = torch.tensor([0] * NPT + [1] * NPT, device=dev)
@@ -292,6 +314,7 @@ def main():
         for g in opt.param_groups:
             g["lr"] = lr
         warm = (it - start_it) < a.critic_warmup
+        beta = anchor_beta_at(it - start_it, a.anchor_beta, a.anchor_beta_final, a.iters)
         net.train()
         n_upd = 0
         for _ in range(a.epochs):
@@ -312,10 +335,10 @@ def main():
                 if anchor is not None:
                     with torch.no_grad():
                         lp_anchor = torch.log_softmax(anchor.actor(f_obs[idx]), -1)
-                    lp = torch.log_softmax(dist.logits, -1)
-                    akl = (lp_anchor.exp() * (lp_anchor - lp)).sum(-1).mean()
-                    if not warm:
-                        loss = loss + a.anchor_beta * akl
+                    with torch.set_grad_enabled(beta > 0 and not warm):
+                        lp = torch.log_softmax(dist.logits, -1)
+                        akl = (lp_anchor.exp() * (lp_anchor - lp)).sum(-1).mean()
+                    loss = add_anchor(loss, akl, beta, warm)
                     stats["anchor_kl"] += akl.item()
                 opt.zero_grad()
                 loss.backward()
@@ -359,7 +382,7 @@ def main():
                    max_k=int(kv.max()) if n_s else 0, committed_share=n_comm / T, recovering_share=n_rec / T,
                    dropped_nan=dropped, nan_worlds=nan_it, **st1, ep_done=len(ep_stats), self_goals=self_goals,
                    past_gf=pgf, past_ga=pga, scr_gf=sgf, scr_ga=sga, scr_n=sn, past_n=pn, falls_per_ep=falls,
-                   collect_s=round(collect_s, 1), update_s=round(update_s, 1))
+                   collect_s=round(collect_s, 1), update_s=round(update_s, 1), anchor_beta=beta)
         logw.writerow([row[c] for c in cols])
         log_f.flush()
         el = time.time() - t_start
@@ -368,7 +391,7 @@ def main():
               f"drib {dec_share['dribble']:.3f} kick {dec_share['kick']:.3f} pass {dec_share['pass']:.3f} | "
               f"committed {row['committed_share']:.3f} rec {row['recovering_share']:.3f} | kicks {st1['kicks']:.0f} "
               f"launched {st1['kicks_launched']:.0f} timeouts {st1['lineup_timeouts']:.0f} | rew {mrew:+.4f} "
-              f"ent {stats['ent']:.2f} vl {stats['vloss']:.3f} kl {stats['kl']:.4f} akl {stats['anchor_kl']:.3f} "
+              f"ent {stats['ent']:.2f} vl {stats['vloss']:.3f} kl {stats['kl']:.4f} akl {stats['anchor_kl']:.3f} b {beta:.3f} "
               f"lr {lr:.1e} | eps {len(ep_stats)} vs past {pgf:.2f}-{pga:.2f} (n={pn}) | vs {a.opp_scripted} "
               f"{sgf:.2f}-{sga:.2f} (n={sn}) | falls/ep {falls:.2f} | nan worlds {nan_it} (dropped {dropped}) | "
               f"{el / 60:.0f} min" + (" | critic warm-up" if warm else ""), flush=True)
