@@ -100,6 +100,30 @@ def decision_mask(layer, recovering):
     return ~layer.committed() & ~recovering
 
 
+def action_mask(st, dribble_r: float = 0.5, kick_r: float = 0.6):
+    """(W, R, N_OPTIONS) bool: True for valid options (WALK always; DRIBBLE within dribble_r;
+    KICK_GOAL within kick_r; PASS within kick_r and at least one other upright teammate)."""
+    pos, fallen, b = st["pos"], st["fallen"], st["ball_pos"]
+    Wn, R = pos.shape[:2]
+    npt = R // 2
+    dev = pos.device
+    bdist = torch.linalg.norm(pos - b[:, None], dim=-1)
+    mask = torch.ones((Wn, R, N_OPTIONS), dtype=torch.bool, device=dev)
+    mask[..., A_DRIBBLE] = bdist <= dribble_r
+    mask[..., A_KICK_GOAL] = bdist <= kick_r
+    # Upright teammate check per team
+    up = (~fallen).reshape(Wn, 2, npt)
+    n_up_team = up.sum(-1, keepdim=True) - up.long()
+    has_mate = (n_up_team > 0).reshape(Wn, R)
+    mask[..., A_PASS] = (bdist <= kick_r) & has_mate
+    return mask
+
+
+def apply_action_mask(logits, mask):
+    """Set disallowed option logits to -1e9 before Categorical / softmax."""
+    return logits.masked_fill(~mask, -1e9)
+
+
 def pass_target_t(st, team, pitch=F.DEFAULT_PITCH):
     """(W, npt, 2) TEAM-frame pass target for every robot of `team`: the other non-fallen teammate
     closest to the opponent goal centre; none -> the goal centre."""

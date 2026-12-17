@@ -254,3 +254,29 @@ def test_reach_kick_plan_and_vstar():
     lay.target = torch.tensor([[[1.2, 0.0], [0.0, 0.0], [0.0, 2.47], [0.0, 9.0]]])
     v = O.OptionLayer._vstar_for(lay, torch.zeros(1, 4, 2))
     assert torch.allclose(v, torch.tensor([[1.4, 0.6, 1.0, 1.4]]), atol=1e-5)
+
+
+def test_action_mask_and_apply():
+    # 1 world, 2v2: r0 at 0.3m (upright mate r1 at 1.0m), r2 at 0.55m (fallen mate r3 at 0.2m)
+    st = {
+        "pos": torch.tensor([[[0.3, 0.0], [1.0, 0.0], [0.55, 0.0], [0.2, 0.0]]]),
+        "fallen": torch.tensor([[False, False, False, True]]),
+        "ball_pos": torch.tensor([[0.0, 0.0]]),
+    }
+    m = S.action_mask(st, dribble_r=0.5, kick_r=0.6)
+    assert m.shape == (1, 4, S.N_OPTIONS)
+    # WALK (0..11) always allowed
+    assert m[..., :S.N_WALK].all()
+    # r0: 0.3m + upright mate -> all 3 skills allowed
+    assert m[0, 0, S.A_DRIBBLE] and m[0, 0, S.A_KICK_GOAL] and m[0, 0, S.A_PASS]
+    # r1: 1.0m -> no skills allowed
+    assert not m[0, 1, S.A_DRIBBLE] and not m[0, 1, S.A_KICK_GOAL] and not m[0, 1, S.A_PASS]
+    # r2: 0.55m + fallen mate -> KICK_GOAL only (no DRIBBLE, no PASS)
+    assert not m[0, 2, S.A_DRIBBLE] and m[0, 2, S.A_KICK_GOAL] and not m[0, 2, S.A_PASS]
+    # r3: 0.2m + upright mate r2 -> all 3 skills allowed
+    assert m[0, 3, S.A_DRIBBLE] and m[0, 3, S.A_KICK_GOAL] and m[0, 3, S.A_PASS]
+    # Masked logits assign ~0 probability to disallowed actions
+    logits = torch.zeros(1, 4, S.N_OPTIONS)
+    probs = torch.distributions.Categorical(logits=S.apply_action_mask(logits, m)).probs
+    assert float(probs[0, 1, S.A_DRIBBLE]) == 0.0
+    assert abs(float(probs[0, 1, :S.N_WALK].sum()) - 1.0) < 1e-6

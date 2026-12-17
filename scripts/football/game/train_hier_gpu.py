@@ -90,11 +90,33 @@ def add_anchor(loss, akl, beta, warm):
     return loss + beta * akl
 
 
+def should_stop_plateau(scr_gds, past_gds, k, min_iters, window, patience, delta, past_delta):
+    """Return True if self-play has plateaued after `k` completed iterations (1-based).
+    Requires `patience` consecutive `window`-iter gains of mean(scr_gd) < `delta` AND
+    mean(past_gd[-window:]) < `past_delta` (ignoring NaNs)."""
+    if patience <= 0 or k < min_iters or len(scr_gds) < (patience + 1) * window:
+        return False
+
+    def _wmean(xs):
+        arr = [v for v in xs if not np.isnan(v)]
+        return float(np.mean(arr)) if arr else float("nan")
+
+    pm = _wmean(past_gds[-window:])
+    if np.isnan(pm) or pm >= past_delta:
+        return False
+    means = [_wmean(scr_gds[len(scr_gds) - (patience + 1 - i) * window: len(scr_gds) - (patience - i) * window])
+             for i in range(patience + 1)]
+    if any(np.isnan(m) for m in means):
+        return False
+    return all((means[i + 1] - means[i]) < delta for i in range(patience))
+
+
 def make_ckpt(net, opt, it, a, lr, npt):
     return dict(model=net.state_dict(), opt=opt.state_dict() if opt is not None else None, iter=it,
                 hidden=(256, 256), args=vars(a), lr=lr, n_per_team=npt, walker=a.walker, selector=True,
                 n_options=S.N_OPTIONS, actor_dim=S.sel_actor_dim(npt), critic_dim=S.sel_critic_dim(npt),
-                kick_mode=getattr(a, "kick_mode", None) or "lineup", pitch=list(getattr(a, "pitch", [])))
+                kick_mode=getattr(a, "kick_mode", None) or "lineup", pitch=list(getattr(a, "pitch", [])),
+                action_mask=bool(getattr(a, "action_mask", False)))
 
 
 def main():
@@ -139,6 +161,14 @@ def main():
                     help="option-layer KICK (default: the init checkpoint's, else reach if --opp-scripted needs it)")
     ap.add_argument("--lineup-commit-s", type=float, default=0.0,
                     help="keep LINEUP committed for this many seconds before allowing cancellation")
+    ap.add_argument("--action-mask", action="store_true",
+                    help="mask out-of-range DRIBBLE/KICK/PASS options (and PASS with no upright teammate)")
+    ap.add_argument("--plateau-patience", type=int, default=0,
+                    help=">0: auto-stop after this many stagnant windows (scr_gd AND past_gd)")
+    ap.add_argument("--plateau-min-iters", type=int, default=200)
+    ap.add_argument("--plateau-window", type=int, default=50)
+    ap.add_argument("--plateau-delta", type=float, default=0.03)
+    ap.add_argument("--plateau-past-delta", type=float, default=0.03)
     ap.add_argument("--eval-every", type=int, default=0, help="save + start a background eval every N iterations")
     ap.add_argument("--eval-cmd", default=None, help="shell command run (background) with {ckpt} after each eval save")
     ap.add_argument("--device", default="cuda:0")
@@ -263,6 +293,8 @@ def main():
     B_fval = torch.zeros(T, W, N, device=dev)
     B_dec = torch.zeros(T, W, N, dtype=torch.bool, device=dev)
     B_learn = torch.zeros(T, W, N, dtype=torch.bool, device=dev)
+    B_mask = torch.ones(T, W, N, S.N_OPTIONS, dtype=torch.bool, device=dev) if a.action_mask else None
+    scr_hist, past_hist = [], []
     stat_keys = ("kick_requests", "kicks", "kicks_launched", "lineup_timeouts", "ball_gone", "dribble_starts")
 
     for it in range(start_it, start_it + a.iters):
@@ -281,7 +313,12 @@ def main():
                 dm = S.decision_mask(layer, env.phys.recovering)
                 n_comm_t += layer.committed().float().mean()
                 n_rec_t += env.phys.recovering.float().mean()
-                dist = torch.distributions.Categorical(logits=net.actor(sobs))
+                logits_t = net.actor(sobs)
+                if B_mask is not None:
+                    am = S.action_mask(st, layer.cfg.dribble_lost_m, layer.cfg.ball_gone_m)
+                    B_mask[t] = am
+                    logits_t = S.apply_action_mask(logits_t, am)
+                dist = torch.distributions.Categorical(logits=logits_t)
                 act = dist.sample()
                 logp = dist.log_prob(act)
                 opp = (team_of[None] != learner[:, None]) & (mode[:, None] != 0)          # (W, N)
@@ -289,7 +326,10 @@ def main():
                     for k, s in enumerate(slots):
                         wk = (mode == 1) & (slot == k)
                         if wk.any():
-                            ak = torch.distributions.Categorical(logits=s.actor(sobs[wk])).sample()
+                            slg = s.actor(sobs[wk])
+                            if B_mask is not None:
+                                slg = S.apply_action_mask(slg, am[wk])
+                            ak = torch.distributions.Categorical(logits=slg).sample()
                             act[wk] = torch.where(opp[wk], ak, act[wk])
                 ws = (mode == 2)[:, None] & opp
                 hwalk = None
@@ -343,6 +383,7 @@ def main():
         c_sel = (c_valid & B_learn).reshape(-1)
         f_obs = B_obs.reshape(-1, AD)[sel]
         f_act, f_logp, f_adv = B_act.reshape(-1)[sel], B_logp.reshape(-1)[sel], adv.reshape(-1)[sel]
+        f_mask = B_mask.reshape(-1, S.N_OPTIONS)[sel] if B_mask is not None else None
         fc_cobs, fc_ret, fc_val = B_cobs.reshape(-1, CD)[c_sel], c_ret.reshape(-1)[c_sel], B_val.reshape(-1)[c_sel]
         n_s, n_c = f_obs.shape[0], fc_cobs.shape[0]
         kv = kk.reshape(-1)[sel].float()
@@ -365,7 +406,10 @@ def main():
                     idx = perm[s0:s0 + a.minibatch]
                     if len(idx) == 0:
                         continue
-                    dist = net.dist(f_obs[idx])
+                    lg = net.actor(f_obs[idx])
+                    if f_mask is not None:
+                        lg = S.apply_action_mask(lg, f_mask[idx])
+                    dist = torch.distributions.Categorical(logits=lg)
                     logp = dist.log_prob(f_act[idx])
                     ratio = torch.exp(logp - f_logp[idx])
                     ad = f_adv[idx]
@@ -375,7 +419,10 @@ def main():
                     loss = pg - a.ent * ent
                     if anchor is not None:
                         with torch.no_grad():
-                            lp_anchor = torch.log_softmax(anchor.actor(f_obs[idx]), -1)
+                            alg = anchor.actor(f_obs[idx])
+                            if f_mask is not None:
+                                alg = S.apply_action_mask(alg, f_mask[idx])
+                            lp_anchor = torch.log_softmax(alg, -1)
                         with torch.set_grad_enabled(beta > 0 and not warm):
                             akl = anchor_kl(dist.logits, lp_anchor, mode=a.anchor_kl_mode)
                         loss = add_anchor(loss, akl, beta, warm)
@@ -465,9 +512,16 @@ def main():
             import subprocess
             subprocess.Popen(a.eval_cmd.format(ckpt=os.path.join(run_dir, f"model_{it + 1}.pt"), it=it + 1),
                              shell=True, start_new_session=True)
+        scr_hist.append(sgf - sga)
+        past_hist.append(pgf - pga)
         stop_file = os.path.join(run_dir, "STOP")
-        if os.path.exists(stop_file):
-            print(f"[stop] {stop_file} found after it {it}: saving and stopping", flush=True)
+        plateau = should_stop_plateau(scr_hist, past_hist, it + 1 - start_it, a.plateau_min_iters,
+                                      a.plateau_window, a.plateau_patience, a.plateau_delta, a.plateau_past_delta)
+        if os.path.exists(stop_file) or plateau:
+            reason = f"{stop_file} found" if os.path.exists(stop_file) else (
+                f"plateau (patience={a.plateau_patience}, window={a.plateau_window}, "
+                f"delta={a.plateau_delta}, past_delta={a.plateau_past_delta})")
+            print(f"[stop] {reason} after it {it}: saving and stopping", flush=True)
             ckp = make_ckpt(net, opt, it + 1, a, lr, NPT)
             torch.save(ckp, os.path.join(run_dir, f"model_{it + 1}.pt"))
             torch.save(ckp, os.path.join(run_dir, "policy.pt"))

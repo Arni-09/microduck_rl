@@ -82,9 +82,9 @@ def main():
     ap.add_argument("--w-ball", type=float, default=2.0)
     ap.add_argument("--w-approach", type=float, default=0.5)
     ap.add_argument("--w-fall", type=float, default=1.0)
-    ap.add_argument("--init", required=True, help="checkpoint to continue (weights + optimizer + iteration)")
+    ap.add_argument("--init", default=None, help="checkpoint to continue (weights + optimizer + iteration), or omit for scratch")
     ap.add_argument("--pool-glob", default=None, help="extra frozen opponents for the past pool")
-    ap.add_argument("--anchor", default="football/runs/bc/model_0.pt")
+    ap.add_argument("--anchor", default=None)
     ap.add_argument("--anchor-beta", type=float, default=None)
     ap.add_argument("--anchor-beta-final", type=float, default=None)
     ap.add_argument("--resume-schedules-from", default=None,
@@ -105,8 +105,12 @@ def main():
     run_dir = os.path.join("football", "runs", a.run_name)     # relative to the repo root (run from there)
     os.makedirs(run_dir, exist_ok=True)
 
-    ck = torch.load(a.init, map_location=dev, weights_only=False)
+    ck = torch.load(a.init, map_location=dev, weights_only=False) if a.init else {}
     start_it = int(ck.get("iter", 0))
+    if a.anchor is None and a.init is not None:
+        default_bc = "football/runs/bc/model_0.pt"
+        if os.path.isfile(default_bc):
+            a.anchor = default_bc
     # Schedules: continue the source run's linear schedules at the iteration we resume from.
     if a.resume_schedules_from:
         src = json.load(open(os.path.join(a.resume_schedules_from, "cfg.json")))
@@ -129,7 +133,8 @@ def main():
         json.dump(dict(vars(a), start_iter=start_it), f, indent=1)
 
     net = ActorCritic(n_per_team=NPT).to(dev)
-    net.load_state_dict(ck["model"])
+    if "model" in ck:
+        net.load_state_dict(ck["model"])
     opt = torch.optim.Adam(net.parameters(), lr=a.lr, eps=1e-5)
     if "opt" in ck:
         opt.load_state_dict(ck["opt"])

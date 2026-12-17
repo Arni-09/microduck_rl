@@ -142,6 +142,21 @@ def test_parse_push_src_and_pull(H):
         H.parse(["pull"])
 
 
+def test_should_stop_plateau(T):
+    f = T.should_stop_plateau
+    # Flat scr_gd + low past_gd -> stops at min_iters when enough windows exist
+    flat = [0.25] * 20 + [0.26] * 20 + [0.265] * 20
+    low_past = [0.01] * 60
+    assert not f(flat, low_past, 60, min_iters=60, window=20, patience=0, delta=0.03, past_delta=0.03)
+    assert not f(flat, low_past, 50, min_iters=60, window=20, patience=2, delta=0.03, past_delta=0.03)
+    assert f(flat, low_past, 60, min_iters=60, window=20, patience=2, delta=0.03, past_delta=0.03)
+    # Still beating past snapshots -> do NOT stop even if scr_gd is flat
+    assert not f(flat, [0.10] * 60, 60, min_iters=60, window=20, patience=2, delta=0.03, past_delta=0.03)
+    # Rising scr_gd -> do NOT stop
+    rising = [0.20] * 20 + [0.30] * 20 + [0.40] * 20
+    assert not f(rising, low_past, 60, min_iters=60, window=20, patience=2, delta=0.03, past_delta=0.03)
+
+
 def test_job_spec_and_command(H):
     a, targv = H.parse(["submit", "--run-name", "football-selector2v2-beta02-s1", "--dry-run", "--", *ABLATION_ARGS])
     assert targv[:2] == ["--run-name", "football-selector2v2-beta02-s1"] and targv[2:] == ABLATION_ARGS

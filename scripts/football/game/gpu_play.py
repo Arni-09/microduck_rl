@@ -73,6 +73,7 @@ class Ctl:
             self.sel, ck = load_selector(path, device)
             assert ck.get("n_per_team", F.N_PER_TEAM) == npt, f"{path} was trained for another team size"
             self.greedy = not spec.startswith("sample:")
+            self.use_mask = bool(ck.get("action_mask", False))
         elif spec not in ("scripted", "stand", "random"):
             from mjlab_microduck.football.policy import ActorCritic
             path = spec.split(":", 1)[1] if spec.startswith("sample:") else spec
@@ -95,6 +96,9 @@ class Ctl:
             from mjlab_microduck.football import selector as S
             sl = slice(team * self.npt, (team + 1) * self.npt)
             logits = self.sel.actor(torch.cat([obs, self.layer.option_obs(S.T_PHASE_NORM)[:, sl]], -1))
+            if self.use_mask:
+                c = self.layer.cfg
+                logits = S.apply_action_mask(logits, S.action_mask(st, c.dribble_lost_m, c.ball_gone_m)[:, sl])
             a = logits.argmax(-1) if self.greedy else torch.distributions.Categorical(logits=logits).sample()
             a = torch.where(S.decision_mask(self.layer, self.layer.ph.recovering)[:, sl], a, 0)   # as in training
             walk, o, tg = S.selector_to_options(a, st, team, self.pitch)
