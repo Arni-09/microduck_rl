@@ -13,7 +13,7 @@ This lets you train locally, on HF Jobs, and on Google Colab interchangeably, an
 | **Local GPU 0** | RTX 5080 (16 GB) | **~16.3 s/it** (~68 min / 250 it) | None | Fast iteration, debugging, smoke tests, `gpu_play` evals, video renders, single 250-it runs |
 | **Local GPU 1** | RTX PRO 4000 Blackwell (24 GB) | Fast (when idle) | None (shared with local LLM) | Second parallel local run when the local LLM isn't running (`--gpu 1`; VRAM guard refuses if >2 GB used) |
 | **HF Jobs** | `l4x1` / `l40sx1` / `a100-large` / `h100x1` | L4 slower than 5080; L40S/A100 faster | Low (managed timeout, auto-uploads) | **Multi-seed sweeps (3–5 seeds in parallel)**, long overnight runs, final thesis tables, full skill retrains |
-| **Google Colab** | L4 / A100 (via Pro credits) | Good on A100; avoid T4 | Medium (idle/12–24 h cutoff; uploads every 25 it) | Burning Pro credits on extra 1–3 h ablation arms, quick interactive checks, or overflow when HF/local are busy |
+| **Google Colab** | L4 / A100 / H100 (via `google-colab-cli`, Pro credits) | Good on A100; ~2× cheaper/hr than HF; avoid T4 | Medium (dynamic CUs, no GPU guarantee; uploads every 25 it) | Burning expiring **200 CUs/month** (Google AI Pro, ~\$20 value, 90-day expiry) on extra 1–3 h ablation arms |
 
 > Because `sim.step()` (MuJoCo Warp Newton solver) is ~91% of wall time, single-GPU runs scale directly with GPU physics throughput, and **running arms/seeds in parallel** gives the biggest total speedup.
 
@@ -38,11 +38,19 @@ uv run python scripts/football/game/hf_train_hier.py stage --run-name init -- \
 uv run python scripts/football/game/hf_train_hier.py push-src
 ```
 
-### 2. Google Colab
-1. Upload/open `notebooks/colab_train_hier.ipynb` in Google Colab.
-2. Open the **Secrets** sidebar (key icon) → add `HF_TOKEN` (same write token) and enable notebook access.
-3. Choose **Runtime → Change runtime type → A100** (or **L4**).
-4. Keep `SOURCE_MODE = "hf_tarball"` (no GitHub push needed) and `UPLOAD_EVERY = 25`.
+### 2. Google Colab (headless CLI — no notebook required)
+Install `google-colab-cli` (`colab` executable) and authenticate once:
+```bash
+uv tool install google-colab-cli
+colab usage   # opens/prints OAuth2 login URL on first run, then shows your exact CU balance & burn rates
+```
+Then launch ephemeral headless GPU jobs with `scripts/football/game/colab_train_hier.sh` (automatically releases the VM when finished and uploads checkpoints every 25 iters):
+```bash
+scripts/football/game/colab_train_hier.sh --run-name <RUN_NAME> --gpu A100 --push-src -- \
+  --iters 250 --n-per-team 2 --pitch 2.4 1.6 0.5 --walker avgvx-guard --kick-mode reach \
+  --opp-scripted hier-dribble --critic-warmup 15 --lineup-commit-s 0.6 --save-every 25 --anchor-beta 0.0
+```
+*(Useful commands: `colab sessions`, `colab stop --all`, `colab ssh`, `colab logout`.)*
 
 ### 3. Local GPUs
 No extra setup — use `scripts/football/game/run_local.sh` (includes a VRAM guard so you won't crash a running job or local LLM, and optional `--tmux`).
@@ -79,9 +87,8 @@ BC="football/runs/selector2v2-bc-hierdyn-s1/model_0.pt"
      --run-name sel2v2-kl-revdecay-s1 --flavor l40sx1 --timeout 3h -- \
      $COMMON --init $BC --anchor-kl-mode reverse --anchor-beta 0.02 --anchor-beta-final 0.0
    ```
-4. **Arm D — Pure from-scratch self-play (no BC / no `--init`) → HF Jobs (or Colab A100 with `FROM_SCRATCH=True`):**
+4. **Arm D — Pure from-scratch self-play (no BC / no `--init`) → Colab A100 (via CLI) or HF Jobs:**
    ```bash
-   uv run python scripts/football/game/hf_train_hier.py submit \
-     --run-name sel2v2-scratch-s1 --flavor l40sx1 --timeout 3h -- \
+   scripts/football/game/colab_train_hier.sh --run-name sel2v2-scratch-s1 --gpu A100 --push-src -- \
      $COMMON --anchor-beta 0.0
    ```
