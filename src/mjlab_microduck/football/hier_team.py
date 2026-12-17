@@ -144,6 +144,11 @@ def _layer_buf(layer, name, shape, dtype, dev):
     if buf is None:
         buf = torch.zeros(shape, dtype=dtype, device=dev)
         setattr(layer, name, buf)
+        hooks = getattr(layer, "_reset_hooks", None)
+        if hooks is not None:
+            def _zero(ids, b=buf):
+                b[ids] = 0
+            hooks.append(_zero)
     return buf
 
 
@@ -173,7 +178,7 @@ def _dyn_second(s, ids, att, b, layer, team, pitch, cfg, acts):
     d_att = torch.linalg.norm(pos[ar, ids[att]] - b, dim=-1)
     d_opp = (torch.linalg.norm(pos[:, opp] - b[:, None], dim=-1) + 10.0 * fallen[:, opp].float()).min(1).values
     want_cover = (b[:, 0] < 0.0) | (d_opp < d_att)
-    tag = f"{abs(hash(cfg)) % 10 ** 8}"            # own role state per variant (BC labels with two dyn teachers at once)
+    tag = f"{abs(hash(cfg)) % 10 ** 8}_t{team}"    # own role state per (variant, team) (BC labels + hier-dyn self-play)
     mode = _layer_buf(layer, f"_dyn_cover_{tag}", (Wn, N), torch.bool, dev)  # per world robot: True = cover
     tin = _layer_buf(layer, f"_dyn_t_{tag}", (Wn, N), torch.float, dev)      # time the other mode has been wanted
     cur = mode[ar, gs]

@@ -281,3 +281,38 @@ def test_lineup_commit_s_blocks_early_cancellation():
     assert lay.committed().tolist() == [[True, False]]
     lay.request(torch.tensor([[O.OPT_WALK, O.OPT_WALK]]))
     assert lay.phase.tolist() == [[O.PH_LINEUP, O.PH_WALK]]
+
+
+def test_hier_dyn_self_play_keys_by_team_and_resets_via_hook():
+    lay = _stub_layer(W=2, R=4, reach=False)
+    st = _state(W=2, npt=2)
+    # ball in own half for team 0 -> team 0 wants cover; opponent (team 1) closer to ball -> team 0 wants cover
+    # place ball at (0, 0) with team 0 far and team 1 close -> team 0 wants cover; wait: place team 0 close to ball at x=-0.5
+    # so team 0 wants cover (b.x < 0) and team 1 wants cover (d_opp < d_att since team 0 is closer)
+    st["ball_pos"][:] = torch.tensor([-0.5, 0.0])
+    st["pos"][:, 0] = torch.tensor([-0.6, 0.0])        # team 0 attacker (0.1 m from ball)
+    st["pos"][:, 1] = torch.tensor([-1.1, 0.0])        # team 0 defender (second robot)
+    st["pos"][:, 2] = torch.tensor([0.5, 0.0])         # team 1 attacker (1.0 m from ball)
+    st["pos"][:, 3] = torch.tensor([1.1, 0.0])         # team 1 defender (second robot)
+    cfg = hier_cfg("hier-dyn")
+    hier_team_t(st, 0, F.DEFAULT_PITCH, lay, cfg)
+    hier_team_t(st, 1, F.DEFAULT_PITCH, lay, cfg)
+    base = abs(hash(cfg)) % 10 ** 8
+    t0 = getattr(lay, f"_dyn_t_{base}_t0")
+    t1 = getattr(lay, f"_dyn_t_{base}_t1")
+    m0 = getattr(lay, f"_dyn_cover_{base}_t0")
+    assert t0 is not t1
+    assert torch.allclose(t0[:, 1], torch.full((2,), 0.2))
+    assert torch.allclose(t1[:, 3], torch.full((2,), 0.2))
+    assert len(lay._reset_hooks) == 4                  # (cover, t) x 2 teams, registered once
+    # second tick does not register duplicate hooks and increments once per team
+    hier_team_t(st, 0, F.DEFAULT_PITCH, lay, cfg)
+    hier_team_t(st, 1, F.DEFAULT_PITCH, lay, cfg)
+    assert len(lay._reset_hooks) == 4
+    assert torch.allclose(t0[:, 1], torch.full((2,), 0.4))
+    assert torch.allclose(t1[:, 3], torch.full((2,), 0.4))
+    # reset world 0 only
+    m0[:, 1] = True
+    lay.reset(torch.tensor([0]))
+    assert float(t0[0, 1]) == 0.0 and float(t1[0, 3]) == 0.0 and bool(m0[0, 1]) is False
+    assert math.isclose(float(t0[1, 1]), 0.4, rel_tol=1e-6) and bool(m0[1, 1]) is True

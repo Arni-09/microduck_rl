@@ -129,8 +129,118 @@ def make_env(W, duration, seed, device="cuda:0", walker="velstand", n_per_team=F
                                                           n_per_team=n_per_team, pitch=pitch)))
 
 
+def parse_skill_args(kick_offset=None, kick_gain=None, skill=None):
+    """Build (SkillCfg | None, set[str] of explicitly passed --skill keys)."""
+    import dataclasses
+    from mjlab_microduck.football.options import SkillCfg, skill_cfg_with
+    skill_cfg = None
+    if kick_offset is not None or kick_gain is not None:
+        skill_cfg = dataclasses.replace(SkillCfg(), **{k: v for k, v in (("kick_dir_offset_deg", kick_offset),
+                                                                          ("kick_dir_gain", kick_gain)) if v is not None})
+    skill_keys = set()
+    if skill:
+        skill_cfg = skill_cfg_with(skill_cfg or SkillCfg(), skill)
+        skill_keys = {item.split("=", 1)[0].strip() for item in skill.split(",") if item.strip()}
+    return skill_cfg, skill_keys
+
+
+def resolve_kick_mode(blue, red, skill_cfg=None, kick_mode=None, skill_keys=()):
+    """Resolve (SkillCfg, km_b, km_r): explicit --kick-mode wins, else explicit --skill kick_mode=...,
+    else infer from the controllers (mixed if they differ)."""
+    import dataclasses
+    from mjlab_microduck.football.options import SkillCfg
+    sc = skill_cfg or SkillCfg()
+    km_b = km_r = None
+    explicit_skill_km = "kick_mode" in skill_keys or (skill_cfg is not None and sc.kick_mode != SkillCfg().kick_mode)
+    if kick_mode is not None or not explicit_skill_km:
+        km_b, km_r = (kick_mode, kick_mode) if kick_mode else (kick_mode_for(blue), kick_mode_for(red))
+        sc = dataclasses.replace(sc, kick_mode=km_b if km_b == km_r else "mixed")
+    return sc, km_b, km_r
+
+
+def summarize_play(score, falls, poss, rec, ball_x, deep_n, role_sw, swap, nan_w, steps, duration, NPT,
+                   layer_stats=None, layer_kick_mode=None, km_b=None, km_r=None, bw=None, rw=None):
+    """Aggregate per-world match tensors into (summary dict, per-match list), excluding NaN worlds from metrics."""
+    W = len(swap)
+    ok = ~nan_w
+    n_ok = int(ok.sum())
+
+    def side(x, blue_side):   # team columns -> blue (0) / red (1)
+        return torch.where(swap, x[:, 1 - blue_side], x[:, blue_side])
+
+    def _mean(x):
+        return float(x.mean()) if x.numel() else float("nan")
+
+    blue_g, red_g = side(score, 0), side(score, 1)
+    blue_f, red_f = side(falls, 0), side(falls, 1)
+    blue_p, red_p = side(poss, 0) / steps, side(poss, 1) / steps
+    blue_r, red_r = side(rec, 0), side(rec, 1)
+    bx = torch.where(swap, -ball_x, ball_x) / steps                           # >0: ball in red's half on average
+    bg_ok, rg_ok = blue_g[ok], red_g[ok]
+    bf_ok, rf_ok = blue_f[ok], red_f[ok]
+    bp_ok, rp_ok = blue_p[ok], red_p[ok]
+    br_ok, rr_ok = blue_r[ok], red_r[ok]
+    bx_ok = torch.nan_to_num(bx[ok])
+    diff_ok = (bg_ok - rg_ok).cpu().numpy()
+    tot_p = float((bp_ok + rp_ok).sum())
+    s = dict(matches=W, duration=duration, n_per_team=NPT, nan_worlds=int(nan_w.sum()),
+             blue_win=_mean((bg_ok > rg_ok).float()), draw=_mean((bg_ok == rg_ok).float()),
+             blue_loss=_mean((bg_ok < rg_ok).float()),
+             blue_goals_per_match=_mean(bg_ok), red_goals_per_match=_mean(rg_ok),
+             goal_diff_per_match=float(diff_ok.mean()) if n_ok > 0 else float("nan"),
+             goal_diff_sem=float(diff_ok.std(ddof=1) / np.sqrt(n_ok)) if n_ok > 1 else float("nan"),
+             blue_falls_per_match=_mean(bf_ok), red_falls_per_match=_mean(rf_ok),
+             blue_possession=_mean(bp_ok), red_possession=_mean(rp_ok),
+             blue_possession_share=float(bp_ok.sum()) / tot_p if tot_p > 0 else float("nan"),
+             blue_getup_s_per_match=_mean(br_ok), red_getup_s_per_match=_mean(rr_ok),
+             mean_ball_x_blue_attack=_mean(bx_ok))
+    top = deep_n.max(-1).values / steps                                       # (W, 2) share of the main last man
+    for nm, col in (("blue", 0), ("red", 1)):
+        t_ok = side(top, col)[ok]
+        s[f"{nm}_roles"] = dict(last_man_top_share=_mean(t_ok),
+                                last_man_switches_per_match=_mean(side(role_sw, col)[ok]),
+                                fixed_last_man_matches=_mean((t_ok >= 0.9).float()))
+    if layer_stats is not None:     # option metrics per side (per match; kicks/dribbles are 0 for walk-only teams)
+        hl_robot_steps = steps * F.LL_PER_HL * NPT
+        for nm, col in (("blue", 0), ("red", 1)):
+            g = {k: side(v, col)[ok] for k, v in layer_stats.items()}
+            n_l = float(g["kicks_launched"].sum())
+            mean = float(g["kick_dir_err_sum"].sum()) / max(n_l, 1)
+            s[f"{nm}_skills"] = dict(
+                walker=bw if col == 0 else rw,
+                kick_requests=_mean(g["kick_requests"]), kicks=_mean(g["kicks"]),
+                kicks_launched=_mean(g["kicks_launched"]), shots_on_goal=_mean(g["kicks_on_target"]),
+                kick_goals=_mean(g["kick_goals"]),
+                kick_dir_err_mean=mean,
+                kick_dir_err_std=max(float(g["kick_dir_err_sq"].sum()) / max(n_l, 1) - mean ** 2, 0.0) ** 0.5,
+                kick_dir_within_10_share=float(g["kick_dir_within_10"].sum()) / max(n_l, 1),
+                kick_ball_speed=float(g["kick_speed_sum"].sum()) / max(n_l, 1),
+                lineup_s_mean=float(g["lineup_s_sum"].sum()) / max(float(g["kicks"].sum()), 1),
+                lineup_timeouts=_mean(g["lineup_timeouts"]), ball_gone=_mean(g["ball_gone"]),
+                interrupted=_mean(g["interrupted"]), gate_refused=_mean(g["gate_refused"]),
+                fell_in_kick=_mean(g["fell_in_kick"]),
+                dribble_starts=_mean(g["dribble_starts"]), dribble_lost=_mean(g["dribble_lost"]),
+                fell_in_dribble=_mean(g["fell_in_dribble"]),
+                kick_mode=(layer_kick_mode if layer_kick_mode != "mixed" else (km_b if col == 0 else km_r)),
+                kick_touches=_mean(g["kick_touches"]), kick_no_touch=_mean(g["kick_no_touch"]),
+                kicks_without_approach=_mean(g["kick_from_spot"]),
+                kick_vstar=float(g["kick_vstar_sum"].sum()) / max(float(g["kicks"].sum()), 1),
+                kick_launch_v=float(g["kick_launch_v_sum"].sum()) / max(float(g["kick_launch_n"].sum()), 1),
+                kick_s_mean=float(g["kick_kick_s_sum"].sum()) / max(float(g["kicks"].sum()), 1),
+                kick_turns=_mean(g["kick_turns"]), turn_timeouts=_mean(g["turn_timeouts"]),
+                turn_left_reach=_mean(g["turn_left_reach"]),
+                turn_s_mean=float(g["turn_s_sum"].sum()) / max(float(g["kick_turns"].sum()), 1),
+                time_share={p: (float(g[f"steps_{p}"].sum()) / (hl_robot_steps * n_ok) if n_ok > 0 else float("nan"))
+                            for p in ("walk", "dribble", "lineup", "settle", "kick", "recover")})
+    per = [dict(blue_goals=int(b), red_goals=int(r), blue_falls=int(bf), red_falls=int(rf),
+                blue_possession=round(float(bp), 4), red_possession=round(float(rp), 4), swapped=bool(w))
+           for b, r, bf, rf, bp, rp, w in zip(blue_g.tolist(), red_g.tolist(), blue_f.tolist(), red_f.tolist(),
+                                              blue_p.tolist(), red_p.tolist(), swap.tolist())]
+    return s, per
+
+
 def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_walker=None, red_walker=None,
-         skill_cfg=None, ll_callback=None, kick_mode=None, **env_kw):
+         skill_cfg=None, ll_callback=None, kick_mode=None, skill_keys=(), **env_kw):
     """Returns (summary dict, per-match list). Worlds [0, matches/2) have blue = team 0,
     the rest blue = team 1 (sides swapped). env_kw: walker, n_per_team, pitch, actions.
     ll_callback(phys) runs after every 50 Hz low-level step (diagnostics, e.g. fall_diag.py).
@@ -147,17 +257,10 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
     swap = torch.arange(W, device=device) >= W // 2
     layer = None
     if use_layer:
-        from mjlab_microduck.football.options import OptionLayer, SkillCfg
+        from mjlab_microduck.football.options import OptionLayer
         team_of = torch.arange(2 * NPT, device=device) // NPT                  # (R,) team of each robot
         blue_is = torch.where(swap[:, None], team_of[None] == 1, team_of[None] == 0)   # (W, R)
-        import dataclasses
-        sc = skill_cfg or SkillCfg()
-        km_b = km_r = None
-        # the controllers pick the kick unless --kick-mode says otherwise or a --skill override set kick_mode itself
-        # (before 16 Dec any skill_cfg, e.g. --skill / --kick-offset, silently kept the default lineup kick)
-        if kick_mode is not None or skill_cfg is None or sc.kick_mode == SkillCfg().kick_mode:
-            km_b, km_r = (kick_mode, kick_mode) if kick_mode else (kick_mode_for(blue), kick_mode_for(red))
-            sc = dataclasses.replace(sc, kick_mode=km_b if km_b == km_r else "mixed")
+        sc, km_b, km_r = resolve_kick_mode(blue, red, skill_cfg, kick_mode, skill_keys)
         layer = OptionLayer(env.phys, sc, walker_names=(bw, rw),
                             walker_of=torch.where(blue_is, 0, 1), seed=seed)
         if sc.kick_mode == "mixed":       # each side keeps the kick its controller was built / trained for
@@ -193,8 +296,13 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
         sw = depth.min(-1).values < depth.gather(-1, keeper[..., None]).squeeze(-1) - ROLE_SWITCH_M
         keeper = torch.where(sw, deepest, keeper)
         role_sw += sw.float()
-        a_b0, a_r0 = cb(st, obs[:, :NPT], 0), cr(st, obs[:, :NPT], 0)       # controller playing team 0
-        a_b1, a_r1 = cb(st, obs[:, NPT:], 1), cr(st, obs[:, NPT:], 1)       # ... team 1
+        same_hier = cb.hier is not None and cb.hier == cr.hier             # avoid double-stepping stateful hier-dyn
+        a_b0 = cb(st, obs[:, :NPT], 0)                                     # controller playing team 0
+        a_r0 = a_b0 if same_hier else cr(st, obs[:, :NPT], 0)
+        a_b1 = cb(st, obs[:, NPT:], 1)                                     # ... team 1
+        a_r1 = a_b1 if same_hier else cr(st, obs[:, NPT:], 1)
+        if same_hier:
+            cr.opts[0], cr.opts[1] = cb.opts[0], cb.opts[1]
         t0 = torch.where(swap[:, None], a_r0, a_b0)
         t1 = torch.where(swap[:, None], a_b1, a_r1)
         if layer is not None:
@@ -223,72 +331,14 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
             kick_goals[torch.arange(W, device=dev), scorer] += ((g != 0) & recent).float()
     score = env.score.float()
     rec = env.phys.recover_steps.reshape(W, 2, NPT).sum(-1) * 0.02          # s in the get-up policy, per team
-
-    def side(x, blue_side):   # team columns -> blue (0) / red (1)
-        return torch.where(swap, x[:, 1 - blue_side], x[:, blue_side])
-
-    blue_g, red_g = side(score, 0), side(score, 1)
-    blue_f, red_f = side(falls, 0), side(falls, 1)
-    blue_p, red_p = side(poss, 0) / steps, side(poss, 1) / steps
-    blue_r, red_r = side(rec, 0), side(rec, 1)
-    bx = torch.nan_to_num(torch.where(swap, -ball_x, ball_x) / steps)          # >0: ball in red's half on average
-    diff = (blue_g - red_g).cpu().numpy()
-    tot_p = float((blue_p + red_p).sum())
-    s = dict(matches=W, duration=duration, n_per_team=NPT, nan_worlds=int(nan_w.sum()),
-             blue_win=float((blue_g > red_g).float().mean()), draw=float((blue_g == red_g).float().mean()),
-             blue_loss=float((blue_g < red_g).float().mean()),
-             blue_goals_per_match=float(blue_g.mean()), red_goals_per_match=float(red_g.mean()),
-             goal_diff_per_match=float(diff.mean()), goal_diff_sem=float(diff.std(ddof=1) / np.sqrt(W)),
-             blue_falls_per_match=float(blue_f.mean()), red_falls_per_match=float(red_f.mean()),
-             blue_possession=float(blue_p.mean()), red_possession=float(red_p.mean()),
-             blue_possession_share=float(blue_p.sum()) / tot_p if tot_p > 0 else float("nan"),
-             blue_getup_s_per_match=float(blue_r.mean()), red_getup_s_per_match=float(red_r.mean()),
-             mean_ball_x_blue_attack=float(bx.mean()))
-    top = deep_n.max(-1).values / steps                                       # (W, 2) share of the main last man
-    for nm, col in (("blue", 0), ("red", 1)):
-        s[f"{nm}_roles"] = dict(last_man_top_share=float(side(top, col).mean()),
-                                last_man_switches_per_match=float(side(role_sw, col).mean()),
-                                fixed_last_man_matches=float((side(top, col) >= 0.9).float().mean()))
-    if layer is not None:     # option metrics per side (per match; kicks/dribbles are 0 for walk-only teams)
-        L = layer.stats()
-        L["kick_goals"] = kick_goals
-        hl_robot_steps = steps * F.LL_PER_HL * NPT
-        for nm, col in (("blue", 0), ("red", 1)):
-            g = {k: side(v, col) for k, v in L.items()}
-            n_l = float(g["kicks_launched"].sum())
-            mean = float(g["kick_dir_err_sum"].sum()) / max(n_l, 1)
-            s[f"{nm}_skills"] = dict(
-                walker=bw if col == 0 else rw,
-                kick_requests=float(g["kick_requests"].mean()), kicks=float(g["kicks"].mean()),
-                kicks_launched=float(g["kicks_launched"].mean()), shots_on_goal=float(g["kicks_on_target"].mean()),
-                kick_goals=float(g["kick_goals"].mean()),
-                kick_dir_err_mean=mean,
-                kick_dir_err_std=max(float(g["kick_dir_err_sq"].sum()) / max(n_l, 1) - mean ** 2, 0.0) ** 0.5,
-                kick_dir_within_10_share=float(g["kick_dir_within_10"].sum()) / max(n_l, 1),
-                kick_ball_speed=float(g["kick_speed_sum"].sum()) / max(n_l, 1),
-                lineup_s_mean=float(g["lineup_s_sum"].sum()) / max(float(g["kicks"].sum()), 1),
-                lineup_timeouts=float(g["lineup_timeouts"].mean()), ball_gone=float(g["ball_gone"].mean()),
-                interrupted=float(g["interrupted"].mean()), gate_refused=float(g["gate_refused"].mean()),
-                fell_in_kick=float(g["fell_in_kick"].mean()),
-                dribble_starts=float(g["dribble_starts"].mean()), dribble_lost=float(g["dribble_lost"].mean()),
-                fell_in_dribble=float(g["fell_in_dribble"].mean()),
-                kick_mode=(layer.cfg.kick_mode if layer.cfg.kick_mode != "mixed" else
-                           ((km_b if col == 0 else km_r))), kick_touches=float(g["kick_touches"].mean()),
-                kick_no_touch=float(g["kick_no_touch"].mean()),
-                kicks_without_approach=float(g["kick_from_spot"].mean()),
-                kick_vstar=float(g["kick_vstar_sum"].sum()) / max(float(g["kicks"].sum()), 1),
-                kick_launch_v=float(g["kick_launch_v_sum"].sum()) / max(float(g["kick_launch_n"].sum()), 1),
-                kick_s_mean=float(g["kick_kick_s_sum"].sum()) / max(float(g["kicks"].sum()), 1),
-                kick_turns=float(g["kick_turns"].mean()), turn_timeouts=float(g["turn_timeouts"].mean()),
-                turn_left_reach=float(g["turn_left_reach"].mean()),
-                turn_s_mean=float(g["turn_s_sum"].sum()) / max(float(g["kick_turns"].sum()), 1),
-                time_share={p: float(g[f"steps_{p}"].sum()) / (hl_robot_steps * W) for p in
-                            ("walk", "dribble", "lineup", "settle", "kick", "recover")})
-    per = [dict(blue_goals=int(b), red_goals=int(r), blue_falls=int(bf), red_falls=int(rf),
-                blue_possession=round(float(bp), 4), red_possession=round(float(rp), 4), swapped=bool(w))
-           for b, r, bf, rf, bp, rp, w in zip(blue_g.tolist(), red_g.tolist(), blue_f.tolist(), red_f.tolist(),
-                                              blue_p.tolist(), red_p.tolist(), swap.tolist())]
-    return s, per
+    layer_stats = None
+    if layer is not None:
+        layer_stats = layer.stats()
+        layer_stats["kick_goals"] = kick_goals
+    return summarize_play(score, falls, poss, rec, ball_x, deep_n, role_sw, swap, nan_w, steps, duration, NPT,
+                          layer_stats=layer_stats, layer_kick_mode=layer.cfg.kick_mode if layer is not None else None,
+                          km_b=km_b if layer is not None else None, km_r=km_r if layer is not None else None,
+                          bw=bw, rw=rw)
 
 
 def fmt(tag, s):
@@ -366,18 +416,10 @@ if __name__ == "__main__":
                     help="option-layer KICK (default: reach if a controller needs it, see kick_mode_for)")
     ap.add_argument("--skill", default=None, help="SkillCfg overrides 'key=val,...' (e.g. kick2=<ckpt>,kick2_gain=1.0)")
     a = ap.parse_args()
-    skill_cfg = None
-    if a.kick_offset is not None or a.kick_gain is not None:
-        import dataclasses
-        from mjlab_microduck.football.options import SkillCfg
-        skill_cfg = dataclasses.replace(SkillCfg(), **{k: v for k, v in (("kick_dir_offset_deg", a.kick_offset),
-                                                                          ("kick_dir_gain", a.kick_gain)) if v is not None})
-    if a.skill:
-        from mjlab_microduck.football.options import SkillCfg, skill_cfg_with
-        skill_cfg = skill_cfg_with(skill_cfg or SkillCfg(), a.skill)
+    skill_cfg, skill_keys = parse_skill_args(a.kick_offset, a.kick_gain, a.skill)
     t0 = time.time()
     s, per = play(a.blue, a.red, a.matches, a.duration, a.seed, blue_walker=a.blue_walker, red_walker=a.red_walker,
-                  skill_cfg=skill_cfg, kick_mode=a.kick_mode, **game_kw(a))
+                  skill_cfg=skill_cfg, kick_mode=a.kick_mode, skill_keys=skill_keys, **game_kw(a))
     s["wall_s"] = time.time() - t0
     print(fmt(f"{a.blue} vs {a.red}", s), f"| {s['wall_s']:.0f} s", flush=True)
     sk = fmt_skills(s)
