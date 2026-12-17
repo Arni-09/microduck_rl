@@ -71,6 +71,17 @@ def anchor_beta_at(k, beta, beta_final, iters):
     return beta + (beta_final - beta) * f
 
 
+def anchor_kl(logits, lp_anchor, mode="reverse"):
+    """Mean KL divergence between the policy (`logits`) and the anchor (`lp_anchor` log-probs).
+    `forward` = KL(anchor || policy); `reverse` = KL(policy || anchor)."""
+    lp = torch.log_softmax(logits, -1)
+    if mode == "forward":
+        return (lp_anchor.exp() * (lp_anchor - lp)).sum(-1).mean()
+    if mode == "reverse":
+        return (lp.exp() * (lp - lp_anchor)).sum(-1).mean()
+    raise ValueError(f"unknown anchor_kl mode: {mode!r}")
+
+
 def add_anchor(loss, akl, beta, warm):
     """PPO loss + beta * anchor KL. beta <= 0 (or critic warm-up) leaves the loss untouched: the anchor KL is
     then a logged statistic only and never enters the graph."""
@@ -114,16 +125,20 @@ def main():
     ap.add_argument("--w-ball", type=float, default=2.0)
     ap.add_argument("--w-approach", type=float, default=0.5)
     ap.add_argument("--w-fall", type=float, default=1.0)
-    ap.add_argument("--init", required=True, help="selector checkpoint: a BC net (iter 0) or a run to resume")
+    ap.add_argument("--init", default=None, help="selector checkpoint: a BC net (iter 0), a run to resume, or omit for scratch")
     ap.add_argument("--pool-glob", default=None, help="extra frozen selector opponents for the past pool")
     ap.add_argument("--anchor", default=None, help="BC selector for the KL anchor (default: --init if it is iter 0)")
     ap.add_argument("--anchor-beta", type=float, default=0.05)
     ap.add_argument("--anchor-beta-final", type=float, default=None,
                     help="decay the anchor weight linearly from --anchor-beta to this over --iters (default: constant)")
+    ap.add_argument("--anchor-kl-mode", choices=["forward", "reverse"], default="reverse",
+                    help="KL(policy || anchor) (reverse, default) or KL(anchor || policy) (forward)")
     ap.add_argument("--critic-warmup", type=int, default=0, help="first N iterations update the critic only")
     ap.add_argument("--kl-target", type=float, default=0.005)
     ap.add_argument("--kick-mode", choices=["lineup", "reach"], default=None,
                     help="option-layer KICK (default: the init checkpoint's, else reach if --opp-scripted needs it)")
+    ap.add_argument("--lineup-commit-s", type=float, default=0.0,
+                    help="keep LINEUP committed for this many seconds before allowing cancellation")
     ap.add_argument("--eval-every", type=int, default=0, help="save + start a background eval every N iterations")
     ap.add_argument("--eval-cmd", default=None, help="shell command run (background) with {ckpt} after each eval save")
     ap.add_argument("--device", default="cuda:0")
@@ -142,23 +157,34 @@ def main():
     run_dir = os.path.join("football", "runs", a.run_name)
     os.makedirs(run_dir, exist_ok=True)
 
-    ck = torch.load(a.init, map_location=dev, weights_only=False)
-    assert ck.get("selector"), f"{a.init} is not a selector checkpoint"
-    start_it = int(ck.get("iter", 0))
-    if a.anchor is None and start_it == 0:
-        a.anchor = a.init
+    ck = None
+    start_it = 0
+    if a.init is not None:
+        ck = torch.load(a.init, map_location=dev, weights_only=False)
+        assert ck.get("selector"), f"{a.init} is not a selector checkpoint"
+        start_it = int(ck.get("iter", 0))
+        if a.anchor is None and start_it == 0:
+            a.anchor = a.init
     if a.kick_mode is None:
         from mjlab_microduck.football.hier_team import needs_reach_kick
-        a.kick_mode = ck.get("kick_mode") or ("reach" if needs_reach_kick(a.opp_scripted) else "lineup")
+        a.kick_mode = (ck.get("kick_mode") if ck is not None else None) or (
+            "reach" if needs_reach_kick(a.opp_scripted) else "lineup")
     with open(os.path.join(run_dir, "cfg.json"), "w") as f:
         json.dump(dict(vars(a), start_iter=start_it), f, indent=1)
 
     net = S.SelectorAC(n_per_team=NPT).to(dev)
-    net.load_state_dict(ck["model"])
+    if ck is not None:
+        net.load_state_dict(ck["model"])
     opt = torch.optim.Adam(net.parameters(), lr=a.lr, eps=1e-5)
-    if ck.get("opt"):
+    if ck is not None and ck.get("opt"):
         opt.load_state_dict(ck["opt"])
     lr = a.lr
+    lr_cli = "--lr" in sys.argv or any(x.startswith("--lr=") for x in sys.argv)
+    if start_it > 0 and ck is not None and "lr" in ck and not lr_cli:
+        lr = float(ck["lr"])
+        print(f"[resume] restored lr {lr:.1e} from checkpoint", flush=True)
+    if a.anchor is None and a.anchor_beta > 0:
+        print(f"[warn] --anchor-beta={a.anchor_beta} set with no --anchor; KL anchor is disabled", flush=True)
     anchor = S.load_selector(a.anchor, dev)[0] if a.anchor else None
 
     pool = []
@@ -188,8 +214,9 @@ def main():
         physics=GpuPhysicsCfg(num_worlds=a.worlds, device=str(dev), seed=a.seed, walker=gk["walker"],
                               n_per_team=NPT, pitch=gk["pitch"])))
     import dataclasses
-    layer = O.OptionLayer(env.phys, dataclasses.replace(O.SkillCfg(), kick_mode=a.kick_mode), walker_names=(a.walker,),
-                          seed=a.seed)
+    layer = O.OptionLayer(env.phys, dataclasses.replace(O.SkillCfg(), kick_mode=a.kick_mode,
+                                                        lineup_commit_s=a.lineup_commit_s),
+                          walker_names=(a.walker,), seed=a.seed)
     env.phys.option_layer = layer
     hcfg = hier_cfg(a.opp_scripted)
     W, T = a.worlds, a.horizon
@@ -215,11 +242,13 @@ def main():
             "dec_dribble", "dec_kick", "dec_pass", "mean_k", "max_k", "committed_share", "recovering_share",
             "dropped_nan", "nan_worlds", "kick_requests", "kicks", "kicks_launched", "lineup_timeouts", "ball_gone",
             "dribble_starts", "ep_done", "self_goals", "past_gf", "past_ga", "scr_gf", "scr_ga", "scr_n", "past_n",
-            "falls_per_ep", "collect_s", "update_s", "anchor_beta"]
+            "falls_per_ep", "collect_s", "update_s", "anchor_beta", "explained_var", "clipfrac", "rew_all"]
     if new_log:
         logw.writerow(cols)
-    elif "anchor_beta" not in open(log_path).readline():
-        cols.remove("anchor_beta")        # resuming a run whose log predates the column: keep its header
+    else:
+        with open(log_path, newline="") as hf:
+            header = set(next(csv.reader(hf), []))
+        cols = [c for c in cols if c in header]    # resuming a run whose log predates new columns: keep its header
     total_steps = 0
     t_start = time.time()
     team_of = torch.tensor([0] * NPT + [1] * NPT, device=dev)
@@ -233,6 +262,7 @@ def main():
     B_nan = torch.zeros(T, W, dtype=torch.bool, device=dev)
     B_fval = torch.zeros(T, W, N, device=dev)
     B_dec = torch.zeros(T, W, N, dtype=torch.bool, device=dev)
+    B_learn = torch.zeros(T, W, N, dtype=torch.bool, device=dev)
     stat_keys = ("kick_requests", "kicks", "kicks_launched", "lineup_timeouts", "ball_gone", "dribble_starts")
 
     for it in range(start_it, start_it + a.iters):
@@ -270,6 +300,7 @@ def main():
                     walk = torch.where(ws, hwalk, walk)      # the scripted team's own walk twist (= gpu_play hier)
                 B_obs[t], B_cobs[t], B_act[t], B_logp[t] = sobs, scobs, act, logp
                 B_dec[t] = dm & ~opp
+                B_learn[t] = ~opp
                 obs, cobs, r, done, info = env.step(walk)
                 B_rew[t] = r
                 ep_falls += info["falls_team"].sum(1).float()
@@ -300,56 +331,77 @@ def main():
         t1 = time.time()
         adv, valid, kk = smdp_gae(B_rew, B_done[..., None], B_dec, B_val, B_fval, last_v, a.gamma, a.lam,
                                   nan=B_nan[..., None])
-        ret = adv + B_val
+        c_adv, c_valid, _ = smdp_gae(B_rew, B_done[..., None], torch.ones_like(B_dec), B_val, B_fval, last_v,
+                                     a.gamma, a.lam, nan=B_nan[..., None])
+        c_ret = c_adv + B_val
         sel = valid.reshape(-1)
-        f_obs, f_cobs = B_obs.reshape(-1, AD)[sel], B_cobs.reshape(-1, CD)[sel]
-        f_act, f_logp = B_act.reshape(-1)[sel], B_logp.reshape(-1)[sel]
-        f_adv, f_ret, f_val = adv.reshape(-1)[sel], ret.reshape(-1)[sel], B_val.reshape(-1)[sel]
-        n_s = f_obs.shape[0]
+        c_sel = (c_valid & B_learn).reshape(-1)
+        f_obs = B_obs.reshape(-1, AD)[sel]
+        f_act, f_logp, f_adv = B_act.reshape(-1)[sel], B_logp.reshape(-1)[sel], adv.reshape(-1)[sel]
+        fc_cobs, fc_ret, fc_val = B_cobs.reshape(-1, CD)[c_sel], c_ret.reshape(-1)[c_sel], B_val.reshape(-1)[c_sel]
+        n_s, n_c = f_obs.shape[0], fc_cobs.shape[0]
         kv = kk.reshape(-1)[sel].float()
         dec_share = {g: float(((f_act >= sl.start) & (f_act < sl.stop)).float().mean()) if n_s else 0.0
                      for g, sl in S.ACTION_GROUPS.items()}
         dropped = int((B_dec & ~valid).sum())
-        stats = dict(ent=0.0, vloss=0.0, pg=0.0, kl=0.0, anchor_kl=0.0)
+        var_y = float(fc_ret.var(unbiased=False)) if n_c > 0 else 0.0
+        explained_var = float(1.0 - (fc_ret - fc_val).var(unbiased=False) / var_y) if var_y > 1e-8 else float("nan")
+        stats = dict(ent=0.0, vloss=0.0, pg=0.0, kl=0.0, anchor_kl=0.0, clipfrac=0.0)
         for g in opt.param_groups:
             g["lr"] = lr
         warm = (it - start_it) < a.critic_warmup
         beta = anchor_beta_at(it - start_it, a.anchor_beta, a.anchor_beta_final, a.iters)
         net.train()
-        n_upd = 0
+        n_a_upd = n_c_upd = 0
         for _ in range(a.epochs):
-            perm = torch.randperm(n_s, device=dev)
-            for s0 in range(0, n_s, a.minibatch):
-                idx = perm[s0:s0 + a.minibatch]
-                dist = net.dist(f_obs[idx])
-                logp = dist.log_prob(f_act[idx])
-                ratio = torch.exp(logp - f_logp[idx])
-                ad = f_adv[idx]
-                ad = (ad - ad.mean()) / (ad.std() + 1e-8)
-                pg = -torch.min(ratio * ad, torch.clamp(ratio, 1 - a.clip, 1 + a.clip) * ad).mean()
-                v = net.value(f_cobs[idx])
-                v_clip = f_val[idx] + torch.clamp(v - f_val[idx], -a.clip * 5, a.clip * 5)
-                vloss = 0.5 * torch.max((v - f_ret[idx]) ** 2, (v_clip - f_ret[idx]) ** 2).mean()
-                ent = dist.entropy().mean()
-                loss = 0.5 * vloss if warm else pg - a.ent * ent + 0.5 * vloss
-                if anchor is not None:
+            if not warm and n_s > 0:
+                perm = torch.randperm(n_s, device=dev)
+                for s0 in range(0, n_s, a.minibatch):
+                    idx = perm[s0:s0 + a.minibatch]
+                    if len(idx) == 0:
+                        continue
+                    dist = net.dist(f_obs[idx])
+                    logp = dist.log_prob(f_act[idx])
+                    ratio = torch.exp(logp - f_logp[idx])
+                    ad = f_adv[idx]
+                    ad = (ad - ad.mean()) / (ad.std(unbiased=False) + 1e-8)
+                    pg = -torch.min(ratio * ad, torch.clamp(ratio, 1 - a.clip, 1 + a.clip) * ad).mean()
+                    ent = dist.entropy().mean()
+                    loss = pg - a.ent * ent
+                    if anchor is not None:
+                        with torch.no_grad():
+                            lp_anchor = torch.log_softmax(anchor.actor(f_obs[idx]), -1)
+                        with torch.set_grad_enabled(beta > 0 and not warm):
+                            akl = anchor_kl(dist.logits, lp_anchor, mode=a.anchor_kl_mode)
+                        loss = add_anchor(loss, akl, beta, warm)
+                        stats["anchor_kl"] += akl.item()
+                    opt.zero_grad()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(net.actor.parameters(), 1.0)
+                    opt.step()
                     with torch.no_grad():
-                        lp_anchor = torch.log_softmax(anchor.actor(f_obs[idx]), -1)
-                    with torch.set_grad_enabled(beta > 0 and not warm):
-                        lp = torch.log_softmax(dist.logits, -1)
-                        akl = (lp_anchor.exp() * (lp_anchor - lp)).sum(-1).mean()
-                    loss = add_anchor(loss, akl, beta, warm)
-                    stats["anchor_kl"] += akl.item()
-                opt.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-                opt.step()
-                with torch.no_grad():
-                    stats["kl"] += ((ratio - 1) - torch.log(ratio)).mean().item()
-                stats["ent"] += ent.item(); stats["vloss"] += vloss.item(); stats["pg"] += pg.item()
-                n_upd += 1
-        for k in stats:
-            stats[k] /= max(1, n_upd)
+                        stats["kl"] += ((ratio - 1) - torch.log(ratio)).mean().item()
+                        stats["clipfrac"] += ((ratio - 1.0).abs() > a.clip).float().mean().item()
+                    stats["ent"] += ent.item(); stats["pg"] += pg.item()
+                    n_a_upd += 1
+            if n_c > 0:
+                perm_c = torch.randperm(n_c, device=dev)
+                for s0 in range(0, n_c, a.minibatch):
+                    idx = perm_c[s0:s0 + a.minibatch]
+                    if len(idx) == 0:
+                        continue
+                    v = net.value(fc_cobs[idx])
+                    v_clip = fc_val[idx] + torch.clamp(v - fc_val[idx], -a.clip * 5, a.clip * 5)
+                    vloss = 0.5 * torch.max((v - fc_ret[idx]) ** 2, (v_clip - fc_ret[idx]) ** 2).mean()
+                    opt.zero_grad()
+                    (0.5 * vloss).backward()
+                    torch.nn.utils.clip_grad_norm_(net.critic.parameters(), 1.0)
+                    opt.step()
+                    stats["vloss"] += vloss.item()
+                    n_c_upd += 1
+        for k in ("ent", "pg", "kl", "anchor_kl", "clipfrac"):
+            stats[k] /= max(1, n_a_upd)
+        stats["vloss"] /= max(1, n_c_upd)
         if a.kl_target > 0 and not warm:
             if stats["kl"] > 2.0 * a.kl_target:
                 lr = max(lr / 1.5, 1e-5)
@@ -374,6 +426,7 @@ def main():
         falls = np.mean([e[4] for e in recent]) if recent else float("nan")
         fps = T * W * N / (time.time() - t0)
         mrew = float(B_rew[B_dec].mean()) if B_dec.any() else float("nan")
+        rew_all = float(B_rew[B_learn].mean()) if B_learn.any() else float("nan")
         st1 = {k: float(layer.stats_t[k].sum()) - st0[k] for k in stat_keys}
         row = dict(iter=it, steps=total_steps, fps=round(fps), rew=mrew, ent=stats["ent"], vloss=stats["vloss"],
                    pg=stats["pg"], kl=stats["kl"], anchor_kl=stats["anchor_kl"], lr=lr, samples=n_s,
@@ -382,7 +435,8 @@ def main():
                    max_k=int(kv.max()) if n_s else 0, committed_share=n_comm / T, recovering_share=n_rec / T,
                    dropped_nan=dropped, nan_worlds=nan_it, **st1, ep_done=len(ep_stats), self_goals=self_goals,
                    past_gf=pgf, past_ga=pga, scr_gf=sgf, scr_ga=sga, scr_n=sn, past_n=pn, falls_per_ep=falls,
-                   collect_s=round(collect_s, 1), update_s=round(update_s, 1), anchor_beta=beta)
+                   collect_s=round(collect_s, 1), update_s=round(update_s, 1), anchor_beta=beta,
+                   explained_var=explained_var, clipfrac=stats["clipfrac"], rew_all=rew_all)
         logw.writerow([row[c] for c in cols])
         log_f.flush()
         el = time.time() - t_start

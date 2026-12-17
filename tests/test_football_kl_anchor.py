@@ -1,6 +1,7 @@
 """KL-anchor search (card t_3fb0972d): the anchor-weight schedule of train_hier_gpu.py and the HF Jobs path
 for the football trainer (scripts/football/game/hf_train_hier.py). CPU only, no network."""
 import importlib.util
+import math
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -76,11 +77,35 @@ def test_beta_zero_keeps_anchor_out_of_the_loss(T):
     assert not same2 and req2 and not torch.allclose(g0, g2)
 
 
+def test_anchor_kl_forward_and_reverse(T):
+    # identical distributions (including constant shift on logits) -> 0
+    logits = torch.tensor([[1.0, -0.5, 0.25], [0.0, 2.0, -1.0]], dtype=torch.float64)
+    lp_same = torch.log_softmax(logits, -1)
+    assert float(T.anchor_kl(logits + 3.7, lp_same, mode="forward")) == pytest.approx(0.0, abs=1e-12)
+    assert float(T.anchor_kl(logits + 3.7, lp_same, mode="reverse")) == pytest.approx(0.0, abs=1e-12)
+    # default mode is reverse
+    p = torch.tensor([[0.9, 0.1]], dtype=torch.float64)      # policy
+    q = torch.tensor([[0.5, 0.5]], dtype=torch.float64)      # anchor
+    lp_p, lp_q = p.log(), q.log()
+    kl_rev = float(T.anchor_kl(lp_p, lp_q))
+    kl_rev_exp = float((p * (lp_p - lp_q)).sum())
+    kl_fwd = float(T.anchor_kl(lp_p, lp_q, mode="forward"))
+    kl_fwd_exp = float((q * (lp_q - lp_p)).sum())
+    assert kl_rev > 0 and kl_fwd > 0
+    assert kl_rev == pytest.approx(kl_rev_exp, rel=1e-12)
+    assert kl_fwd == pytest.approx(kl_fwd_exp, rel=1e-12)
+    assert not math.isclose(kl_rev, kl_fwd, rel_tol=1e-3)    # asymmetric on skewed distributions
+    with pytest.raises(ValueError):
+        T.anchor_kl(lp_p, lp_q, mode="symmetric")
+
+
 def test_trainer_uses_the_schedule(T):
     src = (GAME / "train_hier_gpu.py").read_text()
     assert "loss = add_anchor(loss, akl, beta, warm)" in src
     assert "a.anchor_beta * akl" not in src
     assert "beta = anchor_beta_at(it - start_it, a.anchor_beta, a.anchor_beta_final, a.iters)" in src
+    assert "anchor_kl(dist.logits, lp_anchor, mode=a.anchor_kl_mode)" in src
+    assert "ad.std(unbiased=False)" in src
 
 
 def test_stage_files_cover_everything_the_trainer_loads(H):
