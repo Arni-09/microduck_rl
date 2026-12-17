@@ -97,8 +97,9 @@ def collect(a, gk, clone, seed, dev, opp_net):
         # learner team
         if clone is None:
             act = torch.where(lm, lab, opp_a)
-            walk = S.apply_actions(layer, act, st, env.pitch)
-            walk = torch.where(lm, lab_w, opp_w)                         # teacher / opponents: their own twists
+            S.apply_actions(layer, act, st, env.pitch)
+            lm_walk = torch.where(lab < S.N_WALK, lab_w, 0)              # skills send 0 (stand), matching DAgger/PPO/gpu_play
+            walk = torch.where(lm, lm_walk, opp_w)
         else:
             ca = torch.distributions.Categorical(logits=clone.actor(sobs)).sample()
             act = torch.where(lm, ca, opp_a)
@@ -113,8 +114,10 @@ def collect(a, gk, clone, seed, dev, opp_net):
         nanw |= info["nan_worlds"]
     sc = env.score.float()
     gl = torch.where(learner == 0, sc[:, 0] - sc[:, 1], sc[:, 1] - sc[:, 0])
+    ok = ~nanw
     info = dict(samples=int(sum(len(y) for y in Y)), learner_goal_diff={
-        n: float(gl[opp_t == k].mean()) for k, n in ((0, "scripted"), (1, "hier-dribble"), (2, "net")) if (opp_t == k).any()},
+        n: float(gl[(opp_t == k) & ok].mean()) for k, n in ((0, "scripted"), (1, "hier-dribble"), (2, "net"))
+        if ((opp_t == k) & ok).any()},
         nan_worlds=int(nanw.sum()), clone_teacher_agreement=(agree / max(n_dec, 1)) if clone is not None else None)
     del env, layer
     torch.cuda.empty_cache()
