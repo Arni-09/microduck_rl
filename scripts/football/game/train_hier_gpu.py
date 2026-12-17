@@ -270,16 +270,17 @@ def main():
             refill_slots()
         t0 = time.time()
         net.eval()
-        nan_it = 0
-        n_comm = n_rec = 0.0
+        nan_it_t = torch.zeros((), dtype=torch.long, device=dev)
+        n_comm_t = torch.zeros((), device=dev)
+        n_rec_t = torch.zeros((), device=dev)
         st0 = {k: float(layer.stats_t[k].sum()) for k in stat_keys}
         with torch.no_grad():
             for t in range(T):
                 st = env.state()
                 sobs, scobs = S.selector_obs(obs, cobs, layer)
                 dm = S.decision_mask(layer, env.phys.recovering)
-                n_comm += float(layer.committed().float().mean())
-                n_rec += float(env.phys.recovering.float().mean())
+                n_comm_t += layer.committed().float().mean()
+                n_rec_t += env.phys.recovering.float().mean()
                 dist = torch.distributions.Categorical(logits=net.actor(sobs))
                 act = dist.sample()
                 logp = dist.log_prob(act)
@@ -304,13 +305,14 @@ def main():
                 obs, cobs, r, done, info = env.step(walk)
                 B_rew[t] = r
                 ep_falls += info["falls_team"].sum(1).float()
-                nan_it += int(info["nan_worlds"].sum())
+                nan_it_t += info["nan_worlds"].sum()
                 full_ep = full_ep & ~info["nan_worlds"]
                 B_done[t], B_nan[t] = done, info["nan_worlds"]
                 if done.any():
-                    fs = S.selector_obs(obs, cobs, layer)[1]
-                    B_fval[t] = torch.where(done[:, None], net.value(fs), 0.0)
                     ids = torch.nonzero(done).squeeze(1)
+                    oo = layer.option_obs(S.T_PHASE_NORM)[ids]
+                    B_fval[t].zero_()
+                    B_fval[t, ids] = net.value(torch.cat([cobs[ids], oo], -1))
                     sc = env.score[ids]
                     for w_i, m_i, l_i, g0, g1, fa, fu in zip(ids.tolist(), mode[ids].tolist(), learner[ids].tolist(),
                                                              sc[:, 0].tolist(), sc[:, 1].tolist(),
@@ -322,9 +324,12 @@ def main():
                     ep_falls[ids] = 0
                     m2, l2, s2 = sample_modes(len(ids))
                     mode[ids], learner[ids], slot[ids] = m2, l2, s2
-                    obs, cobs = env.observe()
+                    obs, cobs = env.observe_ids(ids, obs, cobs)
             last_v = net.value(S.selector_obs(obs, cobs, layer)[1])
             B_val = torch.cat([net.value(B_cobs[t0_:t0_ + 4]) for t0_ in range(0, T, 4)])
+        nan_it = int(nan_it_t.item())
+        n_comm = float(n_comm_t.item())
+        n_rec = float(n_rec_t.item())
         collect_s = time.time() - t0
         total_steps += T * W
 

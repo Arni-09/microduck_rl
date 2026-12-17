@@ -365,6 +365,18 @@ class GpuFootballEnv:
         self._state = self.phys.state()
         return build_obs_t(self._state, self.prev_actions, self.pitch)
 
+    def observe_ids(self, ids, obs, cobs):
+        """Recompute obs, cobs (in-place) and refresh self._state only for worlds `ids`."""
+        if len(ids) == 0:
+            return obs, cobs
+        st_full = self.phys.state()
+        self._state = st_full
+        st_sub = {k: v[ids] for k, v in st_full.items()}
+        a_sub, c_sub = build_obs_t(st_sub, self.prev_actions[ids], self.pitch)
+        obs[ids] = a_sub
+        cobs[ids] = c_sub
+        return obs, cobs
+
     def state(self):
         return self._state
 
