@@ -232,6 +232,13 @@ class GpuFootballPhysics:
         self.vel_est = torch.zeros((W, R, 2), device=dev)
         self._ar_w = torch.arange(W, device=dev)
         self._fr = torch.zeros((W, self.nv), device=dev)
+        self._fq_xy = self.fq[:, None] + torch.arange(2, device=dev)       # (R, 2)
+        self._fq_quat = self.fq[:, None] + torch.arange(3, 7, device=dev)  # (R, 4)
+        self._grav_down = torch.tensor([0.0, 0.0, -1.0], device=dev)
+        self._quat_id = torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev)
+        self._efc_arange = torch.arange(self.efc_type.shape[1], device=dev)
+        self._cmd_buf = torch.zeros((W, R, 13), device=dev)
+        self._kickoff_base = None
         self._needs_forward = False
 
     # ------------------------------------------------------------------ utils
@@ -243,11 +250,13 @@ class GpuFootballPhysics:
 
     def kickoff_positions(self, k):
         """(k, R, 3) kickoff formation + noise (team 1 mirrored through the centre)."""
-        form = torch.as_tensor(F.kickoff_formation(self.cfg.n_per_team, self.cfg.pitch), dtype=torch.float32,
-                               device=self.device)
-        base = torch.cat([form, torch.stack([-form[:, 0], -form[:, 1], form[:, 2] + math.pi], 1)], 0)
+        if self._kickoff_base is None:
+            form = torch.as_tensor(F.kickoff_formation(self.cfg.n_per_team, self.cfg.pitch), dtype=torch.float32,
+                                   device=self.device)
+            self._kickoff_base = torch.cat(
+                [form, torch.stack([-form[:, 0], -form[:, 1], form[:, 2] + math.pi], 1)], 0).unsqueeze(0)
         noise = torch.cat([self.randn(k, self.n, 2) * self.cfg.kickoff_noise, self.randn(k, self.n, 1) * 0.15], -1)
-        return base.unsqueeze(0) + noise
+        return self._kickoff_base + noise
 
     def _full_targets(self, pol_targets):
         full = torch.empty(pol_targets.shape[:-1] + (self.J,), device=self.device)
@@ -291,7 +300,7 @@ class GpuFootballPhysics:
         b = self.ball_q
         q[:, b:b + 2] = ball
         q[:, b + 2] = F.BALL_R
-        q[:, b + 3:b + 7] = torch.tensor([1.0, 0, 0, 0], device=dev)
+        q[:, b + 3:b + 7] = self._quat_id
         self.qpos[env_ids] = q
         v = torch.zeros((k, self.nv), device=dev)
         v[:, self.ball_v:self.ball_v + 2] = ball_vel
@@ -329,7 +338,9 @@ class GpuFootballPhysics:
         self.ctrl[:, self.act_idx] = tau
         ext = -self.qfrc_bias[:, self.didx] + self.qfrc_constraint[:, self.didx]
         n_max = self.efc_type.shape[1]
-        valid = torch.arange(n_max, device=self.device)[None] < self.nefc[:, None]
+        if self._efc_arange.shape[0] != n_max:
+            self._efc_arange = torch.arange(n_max, device=self.device)
+        valid = self._efc_arange[None] < self.nefc[:, None]
         is_fr = valid & (self.efc_type == _FRICTION_DOF)
         self._fr.zero_()
         self._fr.scatter_add_(1, torch.where(is_fr, self.efc_id, 0).long(),
@@ -348,24 +359,25 @@ class GpuFootballPhysics:
     def _ll_obs(self):
         if self._needs_forward:
             self.flush_forward()
-        quat = self.qpos[:, self.fq[:, None] + torch.arange(3, 7, device=self.device)]   # (W, R, 4)
+        quat = self.qpos[:, self._fq_quat]                               # (W, R, 4)
         w, xyz = quat[..., :1], quat[..., 1:]
-        g = torch.tensor([0.0, 0.0, -1.0], device=self.device).expand_as(xyz)
+        g = self._grav_down.expand_as(xyz)
         t = 2 * torch.cross(xyz, g, dim=-1)
         pg = g - w * t + torch.cross(xyz, t, dim=-1)
-        cmd = torch.zeros(self.W, self.n, 13, device=self.device)
-        cmd[..., :3] = self.twist
+        self._cmd_buf[..., :3] = self.twist
         return torch.cat([self.sensordata[:, self.gyro], pg, self.qpos[:, self.pq] - self.default_pose,
-                          self.qvel[:, self.pv], self.last_action, cmd], -1)
+                          self.qvel[:, self.pv], self.last_action, self._cmd_buf], -1)
 
-    def board_guard(self, twist, guard_m):
+    def board_guard(self, twist, guard_m, pos=None, c=None, s=None):
         """(W, R, 3) body-frame twist with the component INTO a board removed for robots within
         guard_m (trunk centre) of that board (WalkerSpec.board_guard_m)."""
-        pos = self.qpos[:, self.fq[:, None] + torch.arange(2, device=self.device)]
-        quat = self.qpos[:, self.fq[:, None] + torch.arange(3, 7, device=self.device)]
-        w, x, y, z = quat.unbind(-1)
-        yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
-        c, s = torch.cos(yaw), torch.sin(yaw)
+        if pos is None:
+            pos = self.qpos[:, self._fq_xy]
+        if c is None or s is None:
+            quat = self.qpos[:, self._fq_quat]
+            w, x, y, z = quat.unbind(-1)
+            yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+            c, s = torch.cos(yaw), torch.sin(yaw)
         vx, vy = twist[..., 0], twist[..., 1]
         wx, wy = c * vx - s * vy, s * vx + c * vy
         p = self.cfg.pitch
@@ -379,8 +391,8 @@ class GpuFootballPhysics:
 
     def board_backoff_twist(self, speed):
         """(W, R, 3) body-frame twist that walks each robot straight away from its nearest board."""
-        pos = self.qpos[:, self.fq[:, None] + torch.arange(2, device=self.device)]
-        quat = self.qpos[:, self.fq[:, None] + torch.arange(3, 7, device=self.device)]
+        pos = self.qpos[:, self._fq_xy]
+        quat = self.qpos[:, self._fq_quat]
         w, x, y, z = quat.unbind(-1)
         yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
         p = self.cfg.pitch
@@ -469,18 +481,18 @@ class GpuFootballPhysics:
             b = self.ball_xy()
             g = goal_scored_t(b[:, 0], b[:, 1], self.cfg.pitch)
             goal = torch.where(goal == 0, g, goal)
-        xy = self.qpos[:, self.fq[:, None] + torch.arange(2, device=self.device)]
+        xy = self.qpos[:, self._fq_xy]
         self.vel_est = (xy - self.prev_xy) / (0.02 * n_ll)
         self.prev_xy = xy.clone()
         return goal
 
     # ------------------------------------------------------------------ state
     def state(self):
-        quat = self.qpos[:, self.fq[:, None] + torch.arange(3, 7, device=self.device)]
+        quat = self.qpos[:, self._fq_quat]
         w, x, y, z = quat.unbind(-1)
         yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
         up = 1 - 2 * (x * x + y * y)
-        pos = self.qpos[:, self.fq[:, None] + torch.arange(2, device=self.device)]
+        pos = self.qpos[:, self._fq_xy]
         return dict(pos=pos.clone(), yaw=yaw, vel=self.vel_est.clone(), fallen=up < FALL_UP_Z,
                     ball_pos=self.ball_xy().clone(),
                     ball_vel=self.qvel[:, self.ball_v:self.ball_v + 2].clone())

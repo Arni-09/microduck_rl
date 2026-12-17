@@ -45,6 +45,29 @@ def _wrap(a):
     return torch.remainder(a + math.pi, 2 * math.pi) - math.pi
 
 
+_OBS_CACHE: dict[tuple, tuple] = {}
+
+
+def _obs_consts(npt: int, L2: float, dev: torch.device):
+    key = (npt, L2, str(dev))
+    c = _OBS_CACHE.get(key)
+    if c is None:
+        opp_goal = torch.tensor([L2, 0.0], device=dev)
+        own_goal = torch.tensor([-L2, 0.0], device=dev)
+        teams = []
+        for team in (0, 1):
+            mates = list(range(team * npt, (team + 1) * npt))
+            opps = list(range((1 - team) * npt, (2 - team) * npt))
+            order = torch.tensor(mates + opps, dtype=torch.long, device=dev)
+            mi = torch.tensor(mates, dtype=torch.long, device=dev)
+            opp_t = torch.tensor(opps, dtype=torch.long, device=dev)
+            others = [torch.tensor([j for j in mates if j != i], dtype=torch.long, device=dev) for i in mates]
+            teams.append((mates, order, mi, opp_t, others))
+        c = (opp_goal, own_goal, teams)
+        _OBS_CACHE[key] = c
+    return c
+
+
 def build_obs_t(st, prev_actions, pitch=F.DEFAULT_PITCH):
     """st: world-frame dict, pos (W,n,2) yaw (W,n) vel (W,n,2) fallen (W,n) ball_pos (W,2)
     ball_vel (W,2); prev_actions (W,n) long, n = 2 * npt. Returns actor (W,n,actor_dim(npt)),
@@ -54,21 +77,17 @@ def build_obs_t(st, prev_actions, pitch=F.DEFAULT_PITCH):
     dev = st["pos"].device
     actor = torch.zeros(Wn, N, actor_dim(NPT), device=dev)
     critic = torch.zeros(Wn, N, critic_dim(NPT), device=dev)
-    opp_goal = torch.tensor([pitch.L2, 0.0], device=dev)
-    own_goal = torch.tensor([-pitch.L2, 0.0], device=dev)
+    opp_goal, own_goal, teams = _obs_consts(NPT, pitch.L2, dev)
     for team in (0, 1):
         s = team_frame_t(st, team)
-        mates = list(range(team * NPT, (team + 1) * NPT))
-        opps = list(range((1 - team) * NPT, (2 - team) * NPT))
+        mates, order, mi, opp_t, others = teams[team]
         pos, yaw, vel, fallen = s["pos"], s["yaw"], s["vel"], s["fallen"].float()
         b, bv = s["ball_pos"], s["ball_vel"]
         dball = torch.linalg.norm(pos - b[:, None], dim=-1)                     # (W,6)
-        order = mates + opps
         glob = torch.cat([
             torch.stack([pos[:, order, 0] * POS_SCALE, pos[:, order, 1] * POS_SCALE,
                          torch.cos(yaw[:, order]), torch.sin(yaw[:, order]), fallen[:, order]], -1).reshape(Wn, -1),
             b * POS_SCALE, bv * BALL_VEL_SCALE], -1)                            # (W, 34)
-        mi = torch.tensor(mates, device=dev)
         P, Y = pos[:, mi], yaw[:, mi]                                           # (W,3,2) (W,3)
         c, si = torch.cos(Y), torch.sin(Y)
         rb = _rot(c, si, b[:, None] - P)
@@ -82,8 +101,7 @@ def build_obs_t(st, prev_actions, pitch=F.DEFAULT_PITCH):
                  _rot(c, si, own_goal - P) * POS_SCALE]
         # Other teammates and opponents, each sorted by distance to the observer.
         for k_i, i in enumerate(mates):
-            others_m = torch.tensor([j for j in mates if j != i], device=dev, dtype=torch.long)
-            opp_t = torch.tensor(opps, device=dev)
+            others_m = others[k_i]
             blocks = []
             for grp in (others_m, opp_t):
                 dg = torch.linalg.norm(pos[:, grp] - pos[:, i:i + 1], dim=-1)    # (W,g)
@@ -275,6 +293,9 @@ class GpuFootballEnv:
         self.score = torch.zeros(self.W, 2, dtype=torch.long, device=self.dev)
         self.prev_actions = torch.zeros(self.W, N, dtype=torch.long, device=self.dev)
         self.team_of = torch.tensor([0] * NPT + [1] * NPT, device=self.dev)
+        self._goals = torch.tensor([[self.pitch.L2, 0.0], [-self.pitch.L2, 0.0]], device=self.dev)
+        self._team_off = torch.tensor([0, NPT], dtype=torch.long, device=self.dev)
+        self._ar_2 = torch.arange(2, device=self.dev)
         self._phi_b = torch.zeros(self.W, 2, device=self.dev)
         self._phi_a = torch.zeros(self.W, 2, device=self.dev)
         self._closest = torch.zeros(self.W, 2, dtype=torch.long, device=self.dev)
@@ -301,13 +322,11 @@ class GpuFootballEnv:
         """(phi_b (W,2), phi_a (W,2), closest (W,2) global ids). Distances are frame-invariant;
         the ball potential in team t's frame is -|ball - that team's target goal|."""
         b = st["ball_pos"]
-        L2, NPT = self.pitch.L2, self.npt
-        goals = torch.tensor([[L2, 0.0], [-L2, 0.0]], device=self.dev)       # target goal per team, world frame
-        phi_b = -torch.linalg.norm(b[:, None] - goals[None], dim=-1)
+        phi_b = -torch.linalg.norm(b[:, None] - self._goals[None], dim=-1)
         d = torch.linalg.norm(st["pos"] - b[:, None], dim=-1) + 5.0 * st["fallen"].float()
-        d = d.reshape(-1, 2, NPT)
+        d = d.reshape(-1, 2, self.npt)
         phi_a = -d.min(-1).values
-        closest = d.argmin(-1) + torch.tensor([0, NPT], device=self.dev)
+        closest = d.argmin(-1) + self._team_off
         return phi_b, phi_a, closest
 
     def _refresh_potentials(self, mask=None):
@@ -365,7 +384,7 @@ class GpuFootballEnv:
         scorer = torch.where(goal > 0, 0, 1)
         team_scored = self.team_of[None] == scorer[:, None]                            # (W,6)
         r_goal = torch.where(team_scored, rc.goal, -rc.goal)
-        tgt = torch.where(torch.arange(2, device=self.dev)[None] == scorer[:, None], 0.0, -self.pitch.length)  # (W,2)
+        tgt = torch.where(self._ar_2[None] == scorer[:, None], 0.0, -self.pitch.length)  # (W,2)
         r_goal = r_goal + rc.ball * (rc.gamma * tgt - self._phi_b)[:, self.team_of]
         self.score[g, scorer[g]] += 1
         # ---- ordinary worlds

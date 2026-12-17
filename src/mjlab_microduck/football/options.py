@@ -266,6 +266,10 @@ class OptionLayer:
             self.k2_t_turn = torch.zeros(W, R, device=dev)        # time spent pivoting in this kick request
             self.k2_fellback = torch.zeros(W, R, dtype=torch.bool, device=dev)   # ball left the zone mid-turn
             self.k2_turning = torch.zeros(W, R, dtype=torch.bool, device=dev)
+            self._k2_est_bias = torch.tensor(cfg.kick2_est_bias, dtype=torch.float32, device=dev)
+            self._k2_est_noise = torch.tensor(cfg.kick2_est_noise, dtype=torch.float32, device=dev)
+        self._fq_xy = ph._fq_xy if hasattr(ph, "_fq_xy") else ph.fq[:, None] + torch.arange(2, device=dev)
+        self._fq_quat = ph._fq_quat if hasattr(ph, "_fq_quat") else ph.fq[:, None] + torch.arange(3, 7, device=dev)
         self.walker_of = (torch.zeros(W, R, dtype=torch.long, device=dev) if walker_of is None
                           else walker_of.to(dev).long())
         self.gen = torch.Generator(device=dev)       # own stream: the physics' RNG use stays unchanged
@@ -461,8 +465,7 @@ class OptionLayer:
         self.k2_vstar = torch.where(go, vs, self.k2_vstar)
         self.k2_touched = torch.where(go, False, self.k2_touched)
         self.k2_launch_done = torch.where(go, False, self.k2_launch_done)
-        bias = torch.randn(self.W, self.R, 4, generator=self.gen, device=self.dev) * \
-            torch.tensor(c.kick2_est_bias, device=self.dev)
+        bias = torch.randn(self.W, self.R, 4, generator=self.gen, device=self.dev) * self._k2_est_bias
         self.k2_bias = torch.where(go[..., None], bias, self.k2_bias)
         S["kicks"] += go.float()
         S["lineup_s_sum"] += torch.where(go, self.t_lineup, 0.0)
@@ -497,8 +500,10 @@ class OptionLayer:
         return new
 
     def _robot_state(self, ph):
-        pos = ph.qpos[:, ph.fq[:, None] + torch.arange(2, device=self.dev)]
-        yaw = _yaw_of(ph.qpos, ph.fq, self.dev)
+        pos = ph.qpos[:, self._fq_xy]
+        quat = ph.qpos[:, self._fq_quat]
+        w, x, y, z = quat.unbind(-1)
+        yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
         b = ph.ball_xy()
         bv = ph.qvel[:, ph.ball_v:ph.ball_v + 2]
         return pos, yaw, b, bv
@@ -619,7 +624,7 @@ class OptionLayer:
             bvy = -sy_ * bv[:, None, 0] + cy * bv[:, None, 1]
             live = torch.stack([bx - c.kick2_approach_spot[0], by - c.kick2_approach_spot[1], bvx, bvy], -1)
             live = live + self.k2_bias + torch.randn(self.W, self.R, 4, generator=self.gen, device=self.dev) * \
-                torch.tensor(c.kick2_est_noise, device=self.dev)
+                self._k2_est_noise
             self.k2_hold = torch.where((kk & ~self.k2_touched)[..., None], live, self.k2_hold)
             ok_ = obs.clone()
             kcmd = torch.zeros(self.W, self.R, 13, device=self.dev)
