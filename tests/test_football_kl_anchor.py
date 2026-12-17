@@ -122,8 +122,24 @@ def test_stage_files_cover_everything_the_trainer_loads(H):
                      "ckpts/kick-launch-from-reach499-s1/model_200.pt", BC]
     # an explicit, different anchor is staged too
     assert H.stage_files(ABLATION_ARGS + ["--anchor", "football/runs/x/model_5.pt"])[-1] == "football/runs/x/model_5.pt"
+    # from-scratch (no --init) succeeds and omits init
+    scratch = H.stage_files(["--walker", "avgvx-guard", "--kick-mode", "reach"])
+    assert scratch == [w.walk, w.getup, sk.dribble, sk.kick, sk.kick2]
+    # --actions is staged when provided
+    assert H.stage_files(["--actions", "football/actions.json"])[-1] == "football/actions.json"
     with pytest.raises(ValueError):
         H.stage_files(["--init", "/abs/model_0.pt"])
+    with pytest.raises(ValueError):
+        H.stage_files(["--pool-glob", "/abs/*.pt"])
+
+
+def test_parse_push_src_and_pull(H):
+    a, targv = H.parse(["push-src"])
+    assert a.cmd == "push-src" and a.run_name is None and targv == []
+    a, targv = H.parse(["pull", "--run-name", "r1"])
+    assert a.cmd == "pull" and a.run_name == "r1" and targv == []
+    with pytest.raises(SystemExit):
+        H.parse(["pull"])
 
 
 def test_job_spec_and_command(H):

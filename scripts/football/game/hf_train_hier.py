@@ -6,12 +6,14 @@ skill checkpoints (ckpts/) and the BC init (football/runs/) never reach the job.
 ONE private model repo and runs the trainer through hf_jobs' MICRODUCK_JOB_CMD hook (the job's bootstrap:
 source tarball -> uv sync -> exec the command):
 
-  plan    print the files to stage (sizes, sha256), the job spec and the in-job command. No network.
-  stage   create the PRIVATE stage repo (refuses a public one) and upload the files to the same relative paths.
-  submit  upload the source tarball (private dataset <ns>/mjlab-microduck-src, as hf_jobs does) and start the
-          job; --dry-run = plan.
-  run     INSIDE the job: download the staged files, run the trainer, upload model_*.pt every --upload-every
-          iterations (+ log.csv, cfg.json, train.log) to <stage repo>/runs/<run>/, and once at the end.
+  plan     print the files to stage (sizes, sha256), the job spec and the in-job command. No network.
+  stage    create the PRIVATE stage repo (refuses a public one) and upload the files to the same relative paths.
+  push-src upload the current git-tracked source tarball to <ns>/mjlab-microduck-src as src-latest.tar.gz (for Colab).
+  submit   upload the source tarball (private dataset <ns>/mjlab-microduck-src, as hf_jobs does) and start the
+           job; --dry-run = plan.
+  run      INSIDE the job (or Colab): download the staged files, run the trainer, upload model_*.pt every
+           --upload-every iterations (+ log.csv, cfg.json, train.log) to <stage repo>/runs/<run>/, and once at the end.
+  pull     download runs/<run>/{model_*.pt,log.csv,cfg.json,train.log} from <stage repo> into football/runs/<run>/.
 
 Trainer args go after `--`; --run-name is added from this script's --run-name:
 
@@ -26,9 +28,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import glob
 import hashlib
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -76,16 +80,20 @@ def train_argv(run_name, train_args):
 
 def stage_files(train_args):
     """Repo-relative files the trainer loads that git does not ship: the walker (+ its get-up), the option
-    layer's dribble / kick B (loaded in every kick mode) / reach kick, the init and the anchor selectors."""
+    layer's dribble / kick B (loaded in every kick mode) / reach kick, optional init/anchor selectors,
+    and optional --actions / --pool-glob files."""
     from mjlab_microduck.football import walkers
     from mjlab_microduck.football.options import SkillCfg
 
     walker = walkers.resolve_walker(_opt(train_args, "--walker", "avgvx-guard"))
     sk = SkillCfg()
-    init = _opt(train_args, "--init")
-    if init is None:
-        raise ValueError("--init is required")
-    files = [walker.walk, walker.getup, sk.dribble, sk.kick, sk.kick2, init, _opt(train_args, "--anchor")]
+    files = [walker.walk, walker.getup, sk.dribble, sk.kick, sk.kick2,
+             _opt(train_args, "--init"), _opt(train_args, "--anchor"), _opt(train_args, "--actions")]
+    pool_glob = _opt(train_args, "--pool-glob")
+    if pool_glob:
+        if os.path.isabs(pool_glob):
+            raise ValueError(f"{pool_glob}: --pool-glob must be repo-relative")
+        files.extend(sorted(glob.glob(pool_glob)))
     out = []
     for f in files:
         if f and f not in out:
@@ -151,6 +159,25 @@ def cmd_plan(a, targv):
     return 1 if missing else 0
 
 
+def _check_write_token(api):
+    """Fail fast with an actionable message if the cached HF token is missing or read-only."""
+    from huggingface_hub import get_token
+
+    if not get_token():
+        raise SystemExit("error: no HF token (run `hf auth login` or export HF_TOKEN=...)")
+    try:
+        info = api.whoami()
+    except Exception:
+        return
+    role = info.get("auth", {}).get("accessToken", {}).get("role")
+    if role == "read":
+        raise SystemExit(
+            "error: current HF token is READ-ONLY. Create a fine-grained token with repo write "
+            "(+ Jobs scope for `submit`) at https://huggingface.co/settings/tokens and run "
+            "`hf auth login` or export HF_TOKEN=<token>."
+        )
+
+
 def _private_repo(api, repo, create):
     from huggingface_hub.utils import RepositoryNotFoundError
 
@@ -174,6 +201,7 @@ def cmd_stage(a, targv):
     if missing:
         raise SystemExit(f"error: missing local files {missing}")
     api = HfApi()
+    _check_write_token(api)
     _private_repo(api, a.stage_repo, create=True)
     for f in files:
         if api.file_exists(a.stage_repo, f, repo_type="model"):
@@ -189,6 +217,49 @@ def cmd_stage(a, targv):
     return 0
 
 
+def cmd_push_src(a, targv):
+    """Upload the current repo source tarball to <ns>/mjlab-microduck-src/src-latest.tar.gz (e.g. for Colab)."""
+    from huggingface_hub import HfApi
+
+    from mjlab_microduck import hf_jobs as H
+
+    api = HfApi()
+    _check_write_token(api)
+    src_repo = f"{a.namespace}/mjlab-microduck-src"
+    with tempfile.TemporaryDirectory() as td:
+        tar = Path(td) / "src-latest.tar.gz"
+        sha = H._build_tarball(H._repo_root(), tar)
+        print(f"[src] HEAD={sha}, {tar.stat().st_size / 1e6:.1f} MB -> {src_repo}/src-latest.tar.gz")
+        api.create_repo(src_repo, repo_type="dataset", private=True, exist_ok=True)
+        api.upload_file(path_or_fileobj=str(tar), path_in_repo="src-latest.tar.gz", repo_id=src_repo,
+                        repo_type="dataset", commit_message=f"update src-latest ({sha[:8]})")
+    print(f"[src] done: https://huggingface.co/datasets/{src_repo}")
+    return 0
+
+
+def cmd_pull(a, targv):
+    """Download runs/<run-name>/{model_*.pt,log.csv,cfg.json,train.log} into football/runs/<run-name>/."""
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = HfApi()
+    _private_repo(api, a.stage_repo, create=False)
+    prefix = f"runs/{a.run_name}/"
+    remote_files = [f for f in api.list_repo_files(a.stage_repo, repo_type="model") if f.startswith(prefix)]
+    if not remote_files:
+        raise SystemExit(f"error: no files found under {prefix} in {a.stage_repo}")
+    dst_dir = Path("football/runs") / a.run_name
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for rf in sorted(remote_files):
+        name = rf[len(prefix):]
+        cached = hf_hub_download(a.stage_repo, rf, repo_type="model")
+        dst = dst_dir / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cached, dst)
+        print(f"[pull] {dst} ({dst.stat().st_size / 1e6:.2f} MB)")
+    print(f"[pull] done: {dst_dir}")
+    return 0
+
+
 def cmd_submit(a, targv):
     if a.dry_run:
         return cmd_plan(a, targv)
@@ -196,9 +267,8 @@ def cmd_submit(a, targv):
 
     from mjlab_microduck import hf_jobs as H
 
-    if not get_token():
-        raise SystemExit("error: no HF token (hf auth login)")
     api = HfApi()
+    _check_write_token(api)
     _private_repo(api, a.stage_repo, create=False)
     files = stage_files(targv)
     absent = [f for f in files if not api.file_exists(a.stage_repo, f, repo_type="model")]
@@ -313,8 +383,8 @@ def parse(argv):
     else:
         targs = []
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["plan", "stage", "submit", "run"])
-    ap.add_argument("--run-name", required=True)
+    ap.add_argument("cmd", choices=["plan", "stage", "push-src", "submit", "run", "pull"])
+    ap.add_argument("--run-name", required=False, default=None)
     ap.add_argument("--stage-repo", default=DEFAULT_STAGE_REPO)
     ap.add_argument("--namespace", default=DEFAULT_NAMESPACE)
     ap.add_argument("--flavor", default="l4x1")
@@ -323,12 +393,16 @@ def parse(argv):
     ap.add_argument("--poll-s", type=float, default=60.0)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
-    return a, train_argv(a.run_name, targs)
+    if a.cmd != "push-src" and not a.run_name:
+        ap.error(f"--run-name is required for `{a.cmd}`")
+    return a, ([] if a.cmd in ("push-src", "pull") else train_argv(a.run_name, targs))
 
 
 def main(argv=None):
     a, targv = parse(sys.argv[1:] if argv is None else argv)
-    return dict(plan=cmd_plan, stage=cmd_stage, submit=cmd_submit, run=cmd_run)[a.cmd](a, targv)
+    dispatch = {"plan": cmd_plan, "stage": cmd_stage, "push-src": cmd_push_src,
+                "submit": cmd_submit, "run": cmd_run, "pull": cmd_pull}
+    return dispatch[a.cmd](a, targv)
 
 
 if __name__ == "__main__":
