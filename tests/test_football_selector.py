@@ -114,6 +114,26 @@ def test_episode_end_mid_option_bootstraps_with_the_final_value_and_nan_drops_th
     assert valid[:, 0].tolist() == [False, False, False, True, True, False]
 
 
+def test_nan_dropped_decision_does_not_leak_advantage_to_earlier_decision():
+    T = 5
+    rew = torch.tensor([0.4, 0.2, 0.3, 0.5, 0.0], dtype=torch.float64)[:, None]
+    dec = torch.zeros(T, 1, dtype=torch.bool)
+    dec[[0, 1], 0] = True                              # two decisions before the NaN at t=3
+    done = torch.zeros(T, 1, dtype=torch.bool)
+    done[3] = True
+    nan = torch.zeros(T, 1, dtype=torch.bool)
+    nan[3] = True
+    val = torch.tensor([0.1, 0.6, 0.0, 0.0, 0.0], dtype=torch.float64)[:, None]
+    expected_a0 = 0.4 + G * 0.6 - 0.1                  # R_0 + gamma^k * V(s_1) - V(s_0), zero leakage from adv[1]
+    for bad_v in (999.0, float("nan")):
+        fval = torch.zeros(T, 1, dtype=torch.float64)
+        fval[3] = bad_v
+        adv, valid, _ = smdp_gae(rew, done, dec, val, fval, torch.zeros(1, dtype=torch.float64), G, L, nan=nan)
+        assert bool(valid[0, 0]) is True
+        assert bool(valid[1, 0]) is False
+        assert math.isclose(float(adv[0, 0]), expected_a0, rel_tol=1e-12)
+
+
 # ------------------------------------------------------------------ (c) all-WALK == train_gpu GAE
 def test_all_decisions_reduce_to_train_gpu_gae():
     torch.manual_seed(0)

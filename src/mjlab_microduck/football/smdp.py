@@ -73,7 +73,7 @@ def smdp_gae(rew, done, decision, values, final_values, last_values, gamma, lam,
         kk[t] = torch.where(m, k, 0)
         # a decision at t closes the chain segment: it is the next point for earlier ticks
         Vn = torch.where(m, values[t], Vn)
-        An = torch.where(m, a, An)
+        An = torch.where(m, torch.where(ok, a, 0.0), An)
         ok = torch.where(m, True, ok)
         G = torch.where(m, 0.0, G)
         D = torch.where(m, 1.0, D)
