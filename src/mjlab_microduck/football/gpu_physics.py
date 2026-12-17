@@ -425,10 +425,12 @@ class GpuFootballPhysics:
         self.recovering = torch.where(sel, rec, self.recovering)
         if spec.backoff_speed > 0:
             bo = sel & (self.unstick_left > 0) & ~self.recovering
-            if bo.any():
-                ob = obs.clone()
-                ob[..., 48:51] = self.board_backoff_twist(spec.backoff_speed)
-                a = torch.where(bo[..., None], walker(ob), a)
+            idx = bo.nonzero(as_tuple=True)
+            if idx[0].numel():
+                ob = obs[idx]
+                ob[:, 48:51] = self.board_backoff_twist(spec.backoff_speed)[idx]
+                a = a.clone()
+                a[idx] = walker(ob)
         return a
 
     def ll_step(self):

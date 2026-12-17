@@ -578,75 +578,116 @@ class OptionLayer:
 
         # -------------------------------------------------- command blocks + policies
         P = self.phase
+        dr = P == PH_DRIBBLE
+        kk_all = P == PH_KICK
+        need_walk = ~(dr | kk_all)
+        total_r = self.W * self.R
         o = obs.clone()
-        cmd = torch.zeros(self.W, self.R, 13, device=self.dev)
-        cmd[..., :3] = ph.twist                                              # WALK: the HL twist
+        o[..., CMD] = 0.0
+        o[..., TWIST] = ph.twist                                             # WALK: the HL twist
         lu = P == PH_LINEUP
-        if lu.any():
+        lu_idx = lu.nonzero(as_tuple=True)
+        if lu_idx[0].numel():
+            p_l, y_l, b_l, aim_l = pos[lu_idx], yaw[lu_idx], bb[lu_idx], aim[lu_idx]
             if not self.reach:
-                ltw = lineup_twist(pos, yaw, bb, aim, c.kick_spot)
+                ltw = lineup_twist(p_l, y_l, b_l, aim_l, c.kick_spot)
             else:               # approach: ball on the spot, facing the aim minus the kick's natural offset
-                ltw = lineup_twist(pos, yaw, bb, aim - math.radians(c.kick2_off_deg), c.kick2_approach_spot)
+                ltw = lineup_twist(p_l, y_l, b_l, aim_l - math.radians(c.kick2_off_deg), c.kick2_approach_spot)
                 if c.kick2_turn:    # pivot about the ball (turn-then-kick) instead while the ball is in the zone
-                    _, resid_now = self.kick2_plan(bx, by, yaw_err)
-                    ltw = torch.where(self.k2_turning[..., None], turn_twist(c, bx, by, resid_now), ltw)
+                    bx_l, by_l = bx[lu_idx], by[lu_idx]
+                    _, resid_now = self.kick2_plan(bx_l, by_l, yaw_err[lu_idx])
+                    ltw = torch.where(self.k2_turning[lu_idx][..., None], turn_twist(c, bx_l, by_l, resid_now), ltw)
                 if self.lineup_any:
-                    ltw = torch.where(self.reach_of[..., None], ltw, lineup_twist(pos, yaw, bb, aim, c.kick_spot))
-            cmd[..., :3] = torch.where(lu[..., None], ltw, cmd[..., :3])
+                    ltw = torch.where(self.reach_of[lu_idx][..., None], ltw,
+                                      lineup_twist(p_l, y_l, b_l, aim_l, c.kick_spot))
+            o[lu_idx[0], lu_idx[1], 48:51] = ltw
         still = (P == PH_SETTLE) | (P == PH_RECOVER)
-        cmd[..., :3] = torch.where(still[..., None], 0.0, cmd[..., :3])
-        o[..., CMD] = cmd
+        o[..., TWIST] = torch.where(still[..., None], 0.0, o[..., TWIST])
         a = torch.zeros(self.W, self.R, 14, device=self.dev)
         for k, pol in enumerate(self.walk_pols):
-            m = self.walker_of == k
-            if m.any():
+            m = (self.walker_of == k) & need_walk
+            idx = m.nonzero(as_tuple=True)
+            kn = idx[0].numel()
+            if kn == 0:
+                continue
+            guard_m = self.specs[k].board_guard_m
+            if kn == total_r:
                 ow = o
-                if self.specs[k].board_guard_m is not None:
+                if guard_m is not None:
                     ow = o.clone()
-                    ow[..., TWIST] = ph.board_guard(o[..., TWIST], self.specs[k].board_guard_m)
-                a = torch.where(m[..., None], pol(ow), a)
-        dr = P == PH_DRIBBLE
-        if dr.any():
-            od = obs.clone()
-            e = _wrap(aim - yaw)                                             # heading ball -> target vs robot yaw
-            gov = c.dribble_speed * torch.cos(e).clamp(min=0.0)
-            dcmd = torch.zeros(self.W, self.R, 13, device=self.dev)
-            dcmd[..., 0], dcmd[..., 1], dcmd[..., 2] = gov * torch.cos(e), gov * torch.sin(e), e.clamp(-1.0, 1.0)
-            dcmd[..., 3], dcmd[..., 4], dcmd[..., 5] = bx, by, 1.0
-            od[..., CMD] = dcmd
-            a = torch.where(dr[..., None], self.dribble(od), a)
-        kk = P == PH_KICK
-        kk_all = kk
-        if self.reach and self.lineup_any:
-            kk = kk_all & self.reach_of
-        if kk.any() and self.reach:      # reach kick: BallKickReach's command block (mdp.kick_reach_*_obs)
-            bvx = cy * bv[:, None, 0] + sy_ * bv[:, None, 1]                 # ball velocity, robot yaw frame
-            bvy = -sy_ * bv[:, None, 0] + cy * bv[:, None, 1]
-            live = torch.stack([bx - c.kick2_approach_spot[0], by - c.kick2_approach_spot[1], bvx, bvy], -1)
-            live = live + self.k2_bias + torch.randn(self.W, self.R, 4, generator=self.gen, device=self.dev) * \
-                self._k2_est_noise
-            self.k2_hold = torch.where((kk & ~self.k2_touched)[..., None], live, self.k2_hold)
-            ok_ = obs.clone()
-            kcmd = torch.zeros(self.W, self.R, 13, device=self.dev)
-            kcmd[..., 3:5] = self.k2_hold[..., :2] * 0.25                    # head slot x SEE_OBS_SCALE
-            kcmd[..., 5] = self.aim_in * 0.2 * 0.25                          # aim x AIM_GAIN x SEE_OBS_SCALE
-            kcmd[..., 7:9] = self.k2_hold[..., 2:4] * 0.033                  # body slot: ball velocity, v*
-            kcmd[..., 9] = (self.k2_vstar - 1.0) * 0.025
-            ok_[..., CMD] = kcmd
-            a = torch.where(kk[..., None], self.kick2(ok_), a)
-        if self.reach and self.lineup_any:
-            kk = kk_all & ~self.reach_of
-        if kk.any() and self.lineup_any:
-            ok_ = obs.clone()
-            kcmd = torch.zeros(self.W, self.R, 13, device=self.dev)
-            kcmd[..., 3:5] = self.kick_est * c.kick_obs_scale
-            kcmd[..., 5] = self.aim_in * c.kick_aim_gain * c.kick_obs_scale
-            ok_[..., CMD] = kcmd
-            a = torch.where(kk[..., None], self.kick(ok_), a)
+                    ow[..., TWIST] = ph.board_guard(o[..., TWIST], guard_m, pos=pos, c=cy, s=sy_)
+                a = pol(ow)
+            else:
+                ow = o[idx]
+                if guard_m is not None:
+                    ow[:, TWIST] = ph.board_guard(ow[:, TWIST], guard_m, pos=pos[idx], c=cy[idx], s=sy_[idx])
+                a[idx] = pol(ow)
+        idx = dr.nonzero(as_tuple=True)
+        kn = idx[0].numel()
+        if kn:
+            if kn == total_r:
+                od = obs.clone()
+                e = yaw_err                                                  # heading ball -> target vs robot yaw
+                gov = c.dribble_speed * torch.cos(e).clamp(min=0.0)
+                od[..., CMD] = 0.0
+                od[..., 48], od[..., 49], od[..., 50] = gov * torch.cos(e), gov * torch.sin(e), e.clamp(-1.0, 1.0)
+                od[..., 51], od[..., 52], od[..., 53] = bx, by, 1.0
+                a = self.dribble(od)
+            else:
+                od = obs[idx]
+                e = yaw_err[idx]
+                gov = c.dribble_speed * torch.cos(e).clamp(min=0.0)
+                od[:, CMD] = 0.0
+                od[:, 48], od[:, 49], od[:, 50] = gov * torch.cos(e), gov * torch.sin(e), e.clamp(-1.0, 1.0)
+                od[:, 51], od[:, 52], od[:, 53] = bx[idx], by[idx], 1.0
+                a[idx] = self.dribble(od)
+        if self.reach:      # reach kick: BallKickReach's command block (mdp.kick_reach_*_obs)
+            kk = (kk_all & self.reach_of) if self.lineup_any else kk_all
+            idx = kk.nonzero(as_tuple=True)
+            kn = idx[0].numel()
+            if kn:
+                bvx = cy * bv[:, None, 0] + sy_ * bv[:, None, 1]             # ball velocity, robot yaw frame
+                bvy = -sy_ * bv[:, None, 0] + cy * bv[:, None, 1]
+                live = torch.stack([bx - c.kick2_approach_spot[0], by - c.kick2_approach_spot[1], bvx, bvy], -1)
+                live = live + self.k2_bias + torch.randn(self.W, self.R, 4, generator=self.gen, device=self.dev) * \
+                    self._k2_est_noise
+                self.k2_hold = torch.where((kk & ~self.k2_touched)[..., None], live, self.k2_hold)
+                if kn == total_r:
+                    ok_ = obs.clone()
+                    ok_[..., CMD] = 0.0
+                    ok_[..., 51:53] = self.k2_hold[..., :2] * 0.25           # head slot x SEE_OBS_SCALE
+                    ok_[..., 53] = self.aim_in * 0.2 * 0.25                  # aim x AIM_GAIN x SEE_OBS_SCALE
+                    ok_[..., 55:57] = self.k2_hold[..., 2:4] * 0.033         # body slot: ball velocity, v*
+                    ok_[..., 57] = (self.k2_vstar - 1.0) * 0.025
+                    a = self.kick2(ok_)
+                else:
+                    ok_ = obs[idx]
+                    h = self.k2_hold[idx]
+                    ok_[:, CMD] = 0.0
+                    ok_[:, 51:53] = h[:, :2] * 0.25
+                    ok_[:, 53] = self.aim_in[idx] * 0.2 * 0.25
+                    ok_[:, 55:57] = h[:, 2:4] * 0.033
+                    ok_[:, 57] = (self.k2_vstar[idx] - 1.0) * 0.025
+                    a[idx] = self.kick2(ok_)
+        if self.lineup_any:
+            kk = (kk_all & ~self.reach_of) if self.reach else kk_all
+            idx = kk.nonzero(as_tuple=True)
+            kn = idx[0].numel()
+            if kn:
+                if kn == total_r:
+                    ok_ = obs.clone()
+                    ok_[..., CMD] = 0.0
+                    ok_[..., 51:53] = self.kick_est * c.kick_obs_scale
+                    ok_[..., 53] = self.aim_in * c.kick_aim_gain * c.kick_obs_scale
+                    a = self.kick(ok_)
+                else:
+                    ok_ = obs[idx]
+                    ok_[:, CMD] = 0.0
+                    ok_[:, 51:53] = self.kick_est[idx] * c.kick_obs_scale
+                    ok_[:, 53] = self.aim_in[idx] * c.kick_aim_gain * c.kick_obs_scale
+                    a[idx] = self.kick(ok_)
 
         # -------------------------------------------------- automatic get-up (not inside a running kick)
-        og = obs.clone()
-        og[..., CMD] = 0.0
         any_rec = torch.zeros_like(ph.recovering)
         for k, (spec, gp) in enumerate(zip(self.specs, self.getup_pols)):
             sel = (self.walker_of == k) & ~kk_all
@@ -658,8 +699,17 @@ class OptionLayer:
             else:
                 a = ph._unstick_update(o, up, a, self.walk_pols[k], spec, sel)
             rk = sel & ph.recovering
-            if rk.any():
-                a = torch.where(rk[..., None], gp(og), a)
+            idx = rk.nonzero(as_tuple=True)
+            kn = idx[0].numel()
+            if kn:
+                if kn == total_r:
+                    og = obs.clone()
+                    og[..., CMD] = 0.0
+                    a = gp(og)
+                else:
+                    og = obs[idx]
+                    og[:, CMD] = 0.0
+                    a[idx] = gp(og)
             any_rec |= rk
         ph.recovering = any_rec                  # no get-up policy / inside a kick: never recovering
         ph.recover_steps += ph.recovering.float()
