@@ -289,11 +289,15 @@ class FootballPhysics:
                     and not a.target.removeprefix(pre).startswith("passive_")]
             if carrier is None:
                 bam_model = IP.load_bam_model(IP.BAM_KP_FW, 7.4, IP.BAM_MAX_CURRENT)
+                plastic = os.environ.get("MICRODUCK_PLASTIC_GEARS", "").lower() in ("1", "true", "yes")
+                per_joint = () if plastic else IP.BAM_PER_JOINT_MOTORS
                 carrier, joint_models, _ = bam_servos.resolve_joint_models(
-                    [a.target.removeprefix(pre) for a in acts], IP.BAM_MOTOR_NAME, IP.BAM_MODEL, (),
+                    [a.target.removeprefix(pre) for a in acts], IP.BAM_MOTOR_NAME, IP.BAM_MODEL, per_joint,
                     default_model=bam_model)
                 force_limit = max(IP.BAM_VIN_RANGE[1] * m.kt.value / m.R.value for m in joint_models)
-                carrier.actuator.max_current = None
+                carrier.actuator.kp = bam_model.actuator.kp
+                carrier.actuator.vin = 7.4
+                carrier.actuator.max_current = bam_model.actuator.max_current
                 # (R, J) parameter arrays: compute_frictions adds in place onto a
                 # parameter-shaped array, so per-joint (J,) arrays cannot broadcast.
                 bam_servos.vectorize_parameters(
