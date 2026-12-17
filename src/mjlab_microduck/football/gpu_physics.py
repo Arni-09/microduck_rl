@@ -57,8 +57,11 @@ class GpuPhysicsCfg:
     # equally closely (scripts/football/game/gpu_parity.py) and 10 / 20 is 25% faster.
     iterations: int = 10
     ls_iterations: int = 20
-    nconmax: int = 96                     # contacts per world (pool size = nconmax * W)
-    njmax: int = 640                      # constraint rows per world
+    # Iterative line search matches CPU MuJoCo's exact Newton line search and is faster than
+    # mjlab's default ls_parallel=True at large W (bandwidth-bound when evaluating all ls_iterations).
+    ls_parallel: bool = False
+    nconmax: int | None = None            # contacts/world (None -> scales with robot count: 96 for 3v3)
+    njmax: int | None = None              # constraint rows/world (None -> scales with robot count: 640 for 3v3)
 
 
 # velstand.onnx as a torch module (the walker loader handles any 61D -> 14 walker).
@@ -169,8 +172,10 @@ class GpuFootballPhysics:
             mjm.qpos0[fq0:fq0 + 3] = [0.5 * i - 1.25, 0.6, 0.125]
             mjm.qpos0[fq0 + 3:fq0 + 7] = [1, 0, 0, 0]
         integ = {0: "euler", 3: "implicitfast"}[int(mjm.opt.integrator)]
+        nconmax = cfg.nconmax if cfg.nconmax is not None else max(32, 16 * R)
+        njmax = cfg.njmax if cfg.njmax is not None else max(160, ((106 * R + 31) // 32) * 32)
         scfg = SimulationCfg(
-            nconmax=cfg.nconmax, njmax=cfg.njmax,
+            nconmax=nconmax, njmax=njmax, ls_parallel=cfg.ls_parallel,
             mujoco=MujocoCfg(timestep=0.005, integrator=integ, cone="pyramidal", solver="newton",
                              iterations=cfg.iterations, ls_iterations=cfg.ls_iterations))
         self.sim = Simulation(num_envs=W, cfg=scfg, model=mjm, device=str(dev))
@@ -227,6 +232,7 @@ class GpuFootballPhysics:
         self.vel_est = torch.zeros((W, R, 2), device=dev)
         self._ar_w = torch.arange(W, device=dev)
         self._fr = torch.zeros((W, self.nv), device=dev)
+        self._needs_forward = False
 
     # ------------------------------------------------------------------ utils
     def rand(self, *shape):
@@ -250,7 +256,13 @@ class GpuFootballPhysics:
         return full
 
     # ------------------------------------------------------------------ reset
-    def reset(self, env_ids, players=None, ball=None, ball_vel=None):
+    def flush_forward(self):
+        """Run a deferred sim.forward() if a reset(..., forward=False) is pending."""
+        if self._needs_forward:
+            self.sim.forward()
+            self._needs_forward = False
+
+    def reset(self, env_ids, players=None, ball=None, ball_vel=None, forward=True):
         """Reset worlds env_ids (long tensor). players (k, R, 3) (x, y, yaw); ball (k, 2)."""
         k = len(env_ids)
         if k == 0:
@@ -292,7 +304,11 @@ class GpuFootballPhysics:
         self.bam.q_target[env_ids] = tgt
         self.command[env_ids] = tgt
         self.hist[env_ids] = tgt.unsqueeze(2).expand(-1, -1, self.max_lag + 1, -1)
-        self.sim.forward()
+        if forward:
+            self.sim.forward()
+            self._needs_forward = False
+        else:
+            self._needs_forward = True
         self.last_action[env_ids] = 0.0
         self.recovering[env_ids] = False
         self.getup_run[env_ids] = 0
@@ -305,6 +321,8 @@ class GpuFootballPhysics:
 
     # ------------------------------------------------------------- physics
     def _bam_update(self):
+        if self._needs_forward:
+            self.flush_forward()
         q = self.qpos[:, self.qidx]                      # (W, R, J)
         dq = self.qvel[:, self.didx]
         tau = self.bam.torque(self.bam.q_target, q, dq, self.cfg.vin_drop_gain, IP.BAM_VIN_MIN)
@@ -328,6 +346,8 @@ class GpuFootballPhysics:
         self.bam.q_target = torch.gather(self.hist, 2, idx).squeeze(2)
 
     def _ll_obs(self):
+        if self._needs_forward:
+            self.flush_forward()
         quat = self.qpos[:, self.fq[:, None] + torch.arange(3, 7, device=self.device)]   # (W, R, 4)
         w, xyz = quat[..., :1], quat[..., 1:]
         g = torch.tensor([0.0, 0.0, -1.0], device=self.device).expand_as(xyz)
@@ -400,6 +420,8 @@ class GpuFootballPhysics:
         return a
 
     def ll_step(self):
+        if self._needs_forward:
+            self.flush_forward()
         obs = self._ll_obs()
         if self.option_layer is not None:
             a = self.option_layer.act(self, obs)

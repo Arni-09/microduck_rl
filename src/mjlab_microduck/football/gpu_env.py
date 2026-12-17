@@ -283,7 +283,7 @@ class GpuFootballEnv:
     def _random_layout(self, k):
         return random_layout_t(k, self.phys.gen, self.dev, self.N, self.pitch)
 
-    def _kickoff(self, ids, random_ok):
+    def _kickoff(self, ids, random_ok, forward=True):
         """Reset worlds ids (long). random_ok: bool tensor (k,) — random layout allowed."""
         if len(ids) == 0:
             return
@@ -294,7 +294,7 @@ class GpuFootballEnv:
             rp, rb = self._random_layout(len(ids))
             players = torch.where(use_rand[:, None, None], rp, players)
             ball = torch.where(use_rand[:, None], rb, ball)
-        self.phys.reset(ids, players=players, ball=ball)
+        self.phys.reset(ids, players=players, ball=ball, forward=forward)
         self.prev_actions[ids] = 0
 
     def _potentials(self, st):
@@ -337,7 +337,7 @@ class GpuFootballEnv:
             return
         self.score[ids] = 0
         self.t[ids] = 0
-        self._kickoff(ids, torch.ones(len(ids), dtype=torch.bool, device=self.dev))
+        self._kickoff(ids, torch.ones(len(ids), dtype=torch.bool, device=self.dev), forward=False)
         m = torch.zeros(self.W, dtype=torch.bool, device=self.dev)
         m[ids] = True
         self._refresh_potentials(m)
@@ -381,7 +381,7 @@ class GpuFootballEnv:
         self._phi_b, self._phi_a, self._closest = pb, pa, cl
         gids = torch.nonzero(g).squeeze(1)
         if len(gids):
-            self._kickoff(gids, torch.zeros(len(gids), dtype=torch.bool, device=self.dev))
+            self._kickoff(gids, torch.zeros(len(gids), dtype=torch.bool, device=self.dev), forward=False)
             self._refresh_potentials(g)
         done = self.t >= self.max_steps
         obs, cobs = self.observe()
