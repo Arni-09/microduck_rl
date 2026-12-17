@@ -80,6 +80,7 @@ class SkillCfg:
     lineup_pos_m: float = 0.03
     lineup_yaw_deg: float = 8.0
     lineup_timeout_s: float = 6.0
+    lineup_commit_s: float = 0.0          # > 0: keep LINEUP committed for this long before allowing cancellation
     settle_s: float = 0.3
     gate_pos_m: float = 0.05              # kick only if the ball is this close to the spot ...
     gate_yaw_deg: float = 20.0            # ... and the yaw within this of the aim (else line up again)
@@ -182,8 +183,9 @@ def _yaw_of(qpos, fq, dev):
     return torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
 
-# line-up controller constants (pass_rally.py)
-R_ORBIT, V_MAX, VY_MAX, W_MAX = 0.25, 0.25, 0.1, 0.6
+# line-up controller constants (pass_rally.py); VY_MIN = 0.12 is the walker dead-zone floor
+# (0.08 deadlocked in pass_rally.py), and VY_MAX = 0.15 >= VY_MIN keeps lateral P-scaling above it.
+R_ORBIT, V_MAX, VY_MAX, W_MAX = 0.25, 0.25, 0.15, 0.6
 VX_MIN, VY_MIN, WZ_MIN = 0.12, 0.12, 0.3
 
 
@@ -284,13 +286,27 @@ class OptionLayer:
         self.phase_steps = torch.zeros(W, R, len(PHASE_NAMES), device=dev)
         self.npt = R // 2
         self.ph = ph
+        self._reset_hooks = []
 
     # ---------------------------------------------------------------- HL interface
     def reset(self, ids):
         """World reset (kickoff after a goal / new match): every robot back to WALK."""
         self.phase[ids] = PH_WALK
         self.t_phase[ids] = 0.0
+        self.t_lineup[ids] = 0.0
+        self.target[ids] = 0.0
         self.launched[ids] = False
+        self.last_launch_t[ids] = -1e9
+        if self.reach:
+            self.k2_prev_bv[ids] = 0.0
+            self.k2_touched[ids] = False
+            self.k2_t_touch[ids] = 0.0
+            self.k2_launch_done[ids] = False
+            self.k2_t_turn[ids] = 0.0
+            self.k2_fellback[ids] = False
+            self.k2_turning[ids] = False
+        for fn in self._reset_hooks:
+            fn(ids)
 
     def reset_stats(self):
         for v in self.stats_t.values():
@@ -306,7 +322,7 @@ class OptionLayer:
             target = torch.zeros(self.W, self.R, 2, device=self.dev)
         ph = self.phase
         free = (ph == PH_WALK) | (ph == PH_DRIBBLE)
-        cancel = (ph == PH_LINEUP) & (option != OPT_KICK)
+        cancel = (ph == PH_LINEUP) & (option != OPT_KICK) & ~self.committed()
         self.stats_t["interrupted"] += cancel.float()
         st = free | cancel
         new = torch.where(option == OPT_DRIBBLE, PH_DRIBBLE, torch.where(option == OPT_KICK, PH_LINEUP, PH_WALK))
@@ -324,8 +340,11 @@ class OptionLayer:
         self.target = torch.where(upd[..., None], target, self.target)
 
     def committed(self):
-        """(W, R) bool: robots whose option can't be changed now (settle / kick / recover)."""
-        return self.phase >= PH_SETTLE
+        """(W, R) bool: robots whose option can't be changed now (settle / kick / recover, or early lineup)."""
+        c = self.phase >= PH_SETTLE
+        if self.cfg.lineup_commit_s > 0:
+            c = c | ((self.phase == PH_LINEUP) & (self.t_lineup < self.cfg.lineup_commit_s))
+        return c
 
     def option_obs(self, t_norm: float = 8.0):
         """(W, R, 7) the option state a learned selector observes: phase one-hot (6, PHASE_NAMES) + time
@@ -349,7 +368,7 @@ class OptionLayer:
         in_lu = (ph_ == PH_LINEUP) | (ph_ == PH_SETTLE)
         gone = in_lu & (bdist > c.ball_gone_m)
         fell = in_lu & (ph.recovering | fallen)
-        tout = (ph_ == PH_LINEUP) & (t > c.lineup_timeout_s) & ~gone & ~fell
+        tout = (ph_ == PH_LINEUP) & (self.t_lineup > c.lineup_timeout_s) & ~gone & ~fell
         S["ball_gone"] += gone.float()
         S["fell_in_kick"] += fell.float()
         S["lineup_timeouts"] += tout.float()
