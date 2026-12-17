@@ -182,6 +182,7 @@ def _stub_layer(W=2, R=4, reach=True, cfg=None):
     lay.target = torch.zeros(W, R, 2)
     lay.launched = torch.zeros(W, R, dtype=torch.bool)
     lay.last_launch_t = torch.full((W, 2), -1e9)
+    lay.last_launch_t_at_reset = torch.full((W, 2), -1e9)
     lay.kick_est = torch.zeros(W, R, 2)
     lay.aim_in = torch.zeros(W, R)
     lay.kick_from = torch.zeros(W, R, 2)
@@ -316,3 +317,16 @@ def test_hier_dyn_self_play_keys_by_team_and_resets_via_hook():
     lay.reset(torch.tensor([0]))
     assert float(t0[0, 1]) == 0.0 and float(t1[0, 3]) == 0.0 and bool(m0[0, 1]) is False
     assert math.isclose(float(t0[1, 1]), 0.4, rel_tol=1e-6) and bool(m0[1, 1]) is True
+
+
+def test_last_launch_t_preserved_across_goal_reset_and_cleared_for_next():
+    lay = _stub_layer(W=2, R=4, reach=False)
+    lay.last_launch_t[0, 0] = 10.0
+    lay.reset(torch.tensor([0]))
+    # world 0 preserves 10.0 for post-step kick_goals check, while clearing active last_launch_t
+    assert float(lay.last_launch_t_at_reset[0, 0]) == 10.0
+    assert float(lay.last_launch_t[0, 0]) <= -1e8
+    assert float(lay.last_launch_t_at_reset[1, 0]) <= -1e8
+    # subsequent dribble goal (no new kick) resets world 0 -> at_reset is now -1e9 (no stale credit)
+    lay.reset(torch.tensor([0]))
+    assert float(lay.last_launch_t_at_reset[0, 0]) <= -1e8

@@ -286,6 +286,7 @@ class OptionLayer:
         self.peak_speed = torch.zeros(W, R, device=dev)
         self.now = torch.zeros(W, device=dev)
         self.last_launch_t = torch.full((W, 2), -1e9, device=dev)   # per world, per team (robot // npt)
+        self.last_launch_t_at_reset = torch.full((W, 2), -1e9, device=dev)
         self.stats_t = {k: torch.zeros(W, R, device=dev) for k in STAT_KEYS}
         self.phase_steps = torch.zeros(W, R, len(PHASE_NAMES), device=dev)
         self.npt = R // 2
@@ -300,6 +301,7 @@ class OptionLayer:
         self.t_lineup[ids] = 0.0
         self.target[ids] = 0.0
         self.launched[ids] = False
+        self.last_launch_t_at_reset[ids] = self.last_launch_t[ids]
         self.last_launch_t[ids] = -1e9
         if self.reach:
             self.k2_prev_bv[ids] = 0.0
@@ -318,6 +320,7 @@ class OptionLayer:
         self.phase_steps.zero_()
         self.now.zero_()
         self.last_launch_t.fill_(-1e9)
+        self.last_launch_t_at_reset.fill_(-1e9)
 
     def request(self, option, target=None):
         """option (W, R) long OPT_*, target (W, R, 2) world point for DRIBBLE / KICK. Called once per HL

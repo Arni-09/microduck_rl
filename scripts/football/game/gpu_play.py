@@ -327,7 +327,7 @@ def play(blue, red, matches, duration, seed=0, device="cuda:0", env=None, blue_w
         if layer is not None:          # a goal within 3 s of the scoring team's last launched kick
             g = info["goal"]
             scorer = torch.where(g > 0, 0, 1)
-            recent = (layer.now - layer.last_launch_t.gather(1, scorer[:, None]).squeeze(1)) < 3.0
+            recent = (layer.now - layer.last_launch_t_at_reset.gather(1, scorer[:, None]).squeeze(1)) < 3.0
             kick_goals[torch.arange(W, device=dev), scorer] += ((g != 0) & recent).float()
     score = env.score.float()
     rec = env.phys.recover_steps.reshape(W, 2, NPT).sum(-1) * 0.02          # s in the get-up policy, per team
