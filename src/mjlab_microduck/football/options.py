@@ -129,6 +129,7 @@ class SkillCfg:
     kick2_turn_w: float = 0.8             # rad/s max pivot rate (walker floor WZ_MIN 0.3); 0.8 * 0.15 m = the 0.12 m/s
                                           # side step the walker does at its VY_MIN floor
     kick2_turn_kp: float = 1.0            # m/s per m: drift the ball toward kick2_approach_spot while pivoting
+    kick2_oracle_aim: bool = False        # eval-only ceiling probe: redirect ball velocity to kick_aim on launch
 
 
 def skill_cfg_with(cfg: SkillCfg, spec: str | None) -> SkillCfg:
@@ -561,6 +562,13 @@ class OptionLayer:
         S["kick_dir_within_10"] += (launch & (derr.abs() < 10.0)).float()
         S["kick_speed_sum"] += torch.where(launch, self.peak_speed, 0.0)
         self.launched |= launch
+        if c.kick2_oracle_aim and launch.any():
+            w_any = launch.any(-1)
+            r_idx = launch.long().argmax(-1)
+            spd = torch.linalg.norm(bv, dim=-1).clamp(min=1e-6)
+            ka = self.kick_aim.gather(1, r_idx[:, None]).squeeze(1)
+            v_new = torch.stack([spd * torch.cos(ka), spd * torch.sin(ka)], -1)
+            ph.qvel[:, ph.ball_v:ph.ball_v + 2] = torch.where(w_any[:, None], v_new, bv)
         if self.R % 2 == 0:                        # a game (not the single-robot skill check)
             team_l = launch.reshape(self.W, 2, self.npt).any(-1)
             self.last_launch_t = torch.where(team_l, self.now[:, None], self.last_launch_t)
