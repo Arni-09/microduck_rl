@@ -967,6 +967,9 @@ def make_microduck_ball_kick_reposition_env_cfg(play: bool = False) -> ManagerBa
     r = cfg.rewards["kick_launch"]
     r.params = {**r.params, "free_s": REPO_FREE_S, "comp_gamma": REPO_GAMMA, "tau_s": REPO_TAU_S,
                 "deadline_s": REPO_DEADLINE_S}
+    for grp in ("actor", "critic"):
+        hc = cfg.observations[grp].terms["head_command"]
+        hc.params = {**(hc.params or {}), "live_aim": True}
     cfg.observations["critic"].terms["body_command"] = ObservationTermCfg(
         func=microduck_mdp.kick_reach_cmd_obs, params={"time_scale": REPO_CRITIC_TIME_SCALE})
     if not play:

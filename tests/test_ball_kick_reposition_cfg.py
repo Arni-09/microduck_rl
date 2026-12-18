@@ -39,11 +39,13 @@ def test_cfg_differs_from_dirlaplace_only_where_intended():
         assert {k for k in pb if pa.get(k, None) != pb[k]} == NEW_KICK_REACH
         assert pb["kick_min_speed"] == REPO_KICK_MIN_SPEED and pb["full_box"] == REPO_BOX
         assert pb["aim_offset_deg"] == (REPO_AIM_OFFSET_STAGES[-1][1] if play else REPO_AIM_OFFSET_STAGES[0][1])
-        # actor obs untouched (warm start from launch@200, same 65-D meaning); critic: time in body slot 3 only
+        # actor/critic obs untouched except live_aim=True on head_command (and critic time in body slot 3)
         for k, t in a.observations["actor"].terms.items():
             tb_ = b.observations["actor"].terms[k]
-            assert (t.func, dict(t.params or {}), t.scale) == (tb_.func, dict(tb_.params or {}), tb_.scale), k
+            exp_p = {**dict(t.params or {}), "live_aim": True} if k == "head_command" else dict(t.params or {})
+            assert (t.func, exp_p, t.scale) == (tb_.func, dict(tb_.params or {}), tb_.scale), k
         assert list(a.observations["critic"].terms) == list(b.observations["critic"].terms)
+        assert b.observations["critic"].terms["head_command"].params.get("live_aim") is True
         cb = b.observations["critic"].terms["body_command"]
         assert cb.func is mdp.kick_reach_cmd_obs and cb.params == {"time_scale": REPO_CRITIC_TIME_SCALE}
         assert set(b.curriculum) - set(a.curriculum) == ({"aim_offset"} if not play else set())
@@ -199,5 +201,43 @@ def test_option_layer_overrides_for_the_game_check():
     c = skill_cfg_with(SkillCfg(), "kick2=ckpts/x.pt,kick2_gain=1.0,kick2_min_speed=0.45,kick2_notouch_s=2")
     assert c.kick2 == "ckpts/x.pt" and c.kick2_gain == 1.0 and c.kick2_min_speed == 0.45 and c.kick2_notouch_s == 2.0
     assert SkillCfg().kick2_min_speed == 0.0 and skill_cfg_with(SkillCfg(), None) == SkillCfg()   # default game unchanged
+    assert SkillCfg().kick2_live_aim is False and skill_cfg_with(SkillCfg(), "kick2_live_aim=true").kick2_live_aim
     with pytest.raises(AttributeError):
         skill_cfg_with(SkillCfg(), "kick2_gian=1")
+
+
+def test_live_aim_updates_with_robot_yaw_and_freezes_on_touch():
+    def _set_yaw(env, yaws):
+        for i, y in enumerate(yaws):
+            env.sim.data.qpos[i, 3] = math.cos(y / 2.0)
+            env.sim.data.qpos[i, 6] = math.sin(y / 2.0)
+
+    env, kr = _fake(2)
+    # env 0: target +30 deg, robot yaw 0 -> +30 deg; env 1: target +170 deg, robot yaw -170 deg -> -20 deg (wrap)
+    t0, t1 = math.radians(30.0), math.radians(170.0)
+    env._ball_kick_dir_w = torch.tensor([[math.cos(t0), math.sin(t0)], [math.cos(t1), math.sin(t1)]])
+    env._kick_aim[:] = torch.tensor([t0, math.radians(-20.0)])
+    _set_yaw(env, [0.0, math.radians(-170.0)])
+    _step(env, [[0.0, 0.0], [0.0, 0.0]])
+    o = mdp.kick_reach_ball_obs(env, aim_gain=0.2, live_aim=True)
+    assert torch.allclose(o[:, 2], torch.tensor([math.radians(30.0), math.radians(-20.0)]) * 0.2, atol=1e-5)
+
+    # turn env 0 left by +20 deg -> remaining aim +10 deg; env 1 right by -15 deg (to +175 deg) -> -5 deg
+    _set_yaw(env, [math.radians(20.0), math.radians(175.0)])
+    _step(env, [[0.0, 0.0], [0.0, 0.0]])
+    o_live = mdp.kick_reach_ball_obs(env, aim_gain=0.2, live_aim=True)
+    assert torch.allclose(o_live[:, 2], torch.tensor([math.radians(10.0), math.radians(-5.0)]) * 0.2, atol=1e-5)
+    # default live_aim=False and held=True remain frozen at reset _kick_aim
+    assert torch.allclose(mdp.kick_reach_ball_obs(env, aim_gain=0.2)[:, 2], env._kick_aim * 0.2, atol=1e-5)
+    assert torch.allclose(mdp.kick_reach_ball_obs(env, aim_gain=0.2, held=True, live_aim=True)[:, 2],
+                          env._kick_aim * 0.2, atol=1e-5)
+
+    # strike on env 0 only: env 0 freezes at +10 deg on subsequent turns; env 1 keeps updating
+    _step(env, [[1.0, 0.0], [0.0, 0.0]])
+    mdp._kick_reach_update(env)
+    assert kr.touched[0] and not kr.touched[1]
+    _set_yaw(env, [math.radians(45.0), math.radians(160.0)])
+    _step(env, [[1.0, 0.0], [0.0, 0.0]])
+    o_post = mdp.kick_reach_ball_obs(env, aim_gain=0.2, live_aim=True)
+    assert torch.isclose(o_post[0, 2], torch.tensor(math.radians(10.0) * 0.2), atol=1e-5)
+    assert torch.isclose(o_post[1, 2], torch.tensor(math.radians(10.0) * 0.2), atol=1e-5)

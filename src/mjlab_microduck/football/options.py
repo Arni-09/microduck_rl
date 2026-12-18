@@ -130,6 +130,7 @@ class SkillCfg:
                                           # side step the walker does at its VY_MIN floor
     kick2_turn_kp: float = 1.0            # m/s per m: drift the ball toward kick2_approach_spot while pivoting
     kick2_oracle_aim: bool = False        # eval-only ceiling probe: redirect ball velocity to kick_aim on launch
+    kick2_live_aim: bool = False          # update aim_in from _wrap(kick_aim - yaw) until touch (matches live_aim=True)
 
 
 def skill_cfg_with(cfg: SkillCfg, spec: str | None) -> SkillCfg:
@@ -460,7 +461,7 @@ class OptionLayer:
             self.k2_t_turn = torch.where(turn, self.k2_t_turn + 0.02, self.k2_t_turn)
         else:
             go = live_ap & inz & slow & (resid.abs() <= c.kick2_ok_deg)
-        self.aim_in = torch.where(go, torch.deg2rad(a_deg), self.aim_in)
+        self.aim_in = torch.where(go, yaw_err if c.kick2_live_aim else torch.deg2rad(a_deg), self.aim_in)
         self.kick_from = torch.where(go[..., None], bb, self.kick_from)
         self.kick_aim = torch.where(go, aim, self.kick_aim)
         self.launched = torch.where(go, False, self.launched)
@@ -663,6 +664,8 @@ class OptionLayer:
                 live = live + self.k2_bias + torch.randn(self.W, self.R, 4, generator=self.gen, device=self.dev) * \
                     self._k2_est_noise
                 self.k2_hold = torch.where((kk & ~self.k2_touched)[..., None], live, self.k2_hold)
+                if c.kick2_live_aim:
+                    self.aim_in = torch.where(kk & ~self.k2_touched, _wrap(self.kick_aim - yaw), self.aim_in)
                 if kn == total_r:
                     ok_ = obs.clone()
                     ok_[..., CMD] = 0.0

@@ -6758,7 +6758,8 @@ def _kick_reach_buffers(env: ManagerBasedRlEnv):
             noise_std=torch.zeros(4, device=d), touch_dv=0.15, step=-1,
             launched=torch.zeros(n, dtype=torch.bool, device=d), v_launch=torch.zeros(n, 2, device=d),
             launch_s=KICK_LAUNCH_S, kick_min_speed=0.0, aim_offset=torch.zeros(n, device=d),
-            age=torch.zeros(n, dtype=torch.long, device=d), t_kick=torch.zeros(n, device=d))
+            age=torch.zeros(n, dtype=torch.long, device=d), t_kick=torch.zeros(n, device=d),
+            aim_hold=torch.zeros(n, device=d))
         # age / t_kick: env steps since OUR reset and the touch time on that clock. episode_length_buf is not a
         # since-reset clock for the first episode (train.py starts every env at a random episode length).
         env._kr = kr
@@ -6805,6 +6806,15 @@ def _kick_reach_update(env: ManagerBasedRlEnv, asset_name: str = "ball"):
     live = torch.nan_to_num(_kick_reach_ball_yaw(env, asset_name=asset_name)) + kr.bias + \
         torch.randn(env.num_envs, 4, device=env.device) * kr.noise_std
     kr.hold = torch.where(kr.touched[:, None], kr.hold, live)
+    if hasattr(env, "_ball_kick_dir_w"):
+        r = env.sim.data.qpos[:, env.scene["robot"].indexing.free_joint_q_adr]
+        _, _, yaw = _quat_rpy(r[:, 3:7])
+        cy, sy = torch.cos(yaw), torch.sin(yaw)
+        kd = env._ball_kick_dir_w
+        live_aim = torch.atan2(kd[:, 1] * cy - kd[:, 0] * sy, kd[:, 0] * cy + kd[:, 1] * sy)
+        kr.aim_hold = torch.where(kr.touched, kr.aim_hold, live_aim)
+    elif hasattr(env, "_kick_aim"):
+        kr.aim_hold = torch.where(kr.touched, kr.aim_hold, env._kick_aim)
     return kr
 
 
@@ -6949,16 +6959,22 @@ def reset_kick_reach(
     true = torch.cat([pos - torch.tensor(KICK_REACH_SPOT, device=dev), vel], 1)
     kr.hold[ids] = true + kr.bias[ids]
     kr.held0[ids] = kr.hold[ids]
+    kr.aim_hold[ids] = a
 
 
-def kick_reach_ball_obs(env: ManagerBasedRlEnv, aim_gain: float = 0.2, held: bool = False) -> torch.Tensor:
+def kick_reach_ball_obs(env: ManagerBasedRlEnv, aim_gain: float = 0.2, held: bool = False,
+                        live_aim: bool = False) -> torch.Tensor:
     """Head-command slot (4): [ball x - spot, ball y - spot, aim * aim_gain, 0], yaw frame, m / rad; term scale 0.25 as
     kick_aim_obs (same meaning as kick B's slot, which held the offset measured at reset). ``held`` = kick B's view:
-    the estimate taken at reset, never updated (exam baseline for kick B / dirgate)."""
+    the estimate taken at reset, never updated (exam baseline for kick B / dirgate). ``live_aim`` = express the world
+    kick direction in the robot's current yaw frame until touch (frozen on touch like ``kr.hold``) so a turning robot
+    can observe its remaining aim error; off by default to preserve legacy frozen-aim checkpoints."""
     kr = _kick_reach_update(env)
     out = torch.zeros(env.num_envs, 4, device=env.device)
     out[:, :2] = (kr.held0 if held else kr.hold)[:, :2]
-    if hasattr(env, "_kick_aim"):
+    if live_aim and not held:
+        out[:, 2] = kr.aim_hold * aim_gain
+    elif hasattr(env, "_kick_aim"):
         out[:, 2] = env._kick_aim * aim_gain
     return out
 
